@@ -197,8 +197,28 @@ impl Network<f32> {
             None => return false,
         };
         let by_id: FnvHashMap<usize, &ParsedNeuron> = parsed.iter().map(|n| (n.id, n)).collect();
+        // Precompute each neuron's jumper inputs once: only a neuron with jumpers (or `parent`)
+        // can lose inputs when a sub-genome is removed.
+        let jumper_targets: Vec<(&ParsedNeuron, Vec<(usize, usize)>)> = parsed
+            .iter()
+            .filter_map(|target| {
+                let jumpers: Vec<(usize, usize)> = target
+                    .inputs
+                    .iter()
+                    .filter_map(|&(position, source)| match source {
+                        Source::Forward(s) | Source::Recurrent(s) => Some((position, s)),
+                        _ => None,
+                    })
+                    .collect();
+                if jumpers.is_empty() {
+                    None
+                } else {
+                    Some((target, jumpers))
+                }
+            })
+            .collect();
 
-        for h in ids {
+        'candidates: for h in ids {
             let hidden = match by_id.get(h) {
                 Some(&hidden) => hidden,
                 None => continue,
@@ -212,24 +232,40 @@ impl Network<f32> {
                 continue;
             }
 
+            let is_removed_pos = |pos: usize| pos >= hidden.index && pos < hidden.end;
+            let is_removed_id = |id: usize| by_id.get(&id).map_or(false, |n| is_removed_pos(n.index));
+
+            // Skip provably invalid candidates before allocating anything: any surviving neuron
+            // that loses all of its inputs cannot produce a valid network.
+            for (target, jumpers) in &jumper_targets {
+                if is_removed_pos(target.index) {
+                    continue;
+                }
+                let mut lost = usize::from(target.index == parent.index);
+                for &(_, source_id) in jumpers {
+                    if is_removed_id(source_id) {
+                        lost += 1;
+                    }
+                }
+                if lost >= target.inputs.len() {
+                    continue 'candidates;
+                }
+            }
+
             let mut keep = vec![true; self.genome.len()];
             let mut delta = vec![0_i32; self.genome.len()];
             for k in &mut keep[hidden.index..hidden.end] {
                 *k = false;
             }
             delta[parent.index] += 1;
-            let removed: FnvHashSet<usize> = parsed
-                .iter()
-                .filter(|n| n.index >= hidden.index && n.index < hidden.end)
-                .map(|n| n.id)
-                .collect();
-            for target in parsed.iter().filter(|n| !removed.contains(&n.id)) {
-                for &(position, source) in &target.inputs {
-                    if let Source::Forward(s) | Source::Recurrent(s) = source {
-                        if removed.contains(&s) {
-                            keep[position] = false;
-                            delta[target.index] += 1;
-                        }
+            for (target, jumpers) in &jumper_targets {
+                if is_removed_pos(target.index) {
+                    continue;
+                }
+                for &(position, source_id) in jumpers {
+                    if is_removed_id(source_id) {
+                        keep[position] = false;
+                        delta[target.index] += 1;
                     }
                 }
             }
@@ -755,6 +791,46 @@ mod tests {
 
         assert_eq!(last_len, 1 + hidden * 2 + 1);
         assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+    }
+
+    #[test]
+    fn remove_subnetwork_skips_emptied_neurons_before_allocating() {
+        use std::time::{Duration, Instant};
+
+        // N0 has 20,000 direct inputs plus 600 hidden pairs (H_k[I0], D_k[JR(H_k)]).
+        // Trying to remove any H_k empties D_k; skipping provably invalid candidates before
+        // allocating/cloning the genome keeps this instant instead of cloning 20,000+ genes 600 times.
+        let inputs = 20_000_usize;
+        let pairs = 600_usize;
+        let mut gin = 1_usize;
+        let mut genome = Vec::with_capacity(1 + inputs + pairs * 4);
+        genome.push(n(0, gin, (inputs + pairs * 2) as i32, 0));
+        gin += 1;
+        for label in 0..inputs {
+            genome.push(i(label, gin));
+            gin += 1;
+        }
+        let mut bad_ids = Vec::with_capacity(pairs);
+        for k in 0..pairs {
+            let h_id = 1 + 2 * k;
+            let d_id = 2 + 2 * k;
+            bad_ids.push(h_id);
+            genome.push(n(h_id, gin, 1, 1));
+            gin += 1;
+            genome.push(i(0, gin));
+            gin += 1;
+            genome.push(n(d_id, gin, 1, 1));
+            gin += 1;
+            genome.push(jr(h_id, gin, 2));
+            gin += 1;
+        }
+        let mut network = net(genome, inputs, 1);
+
+        let start = Instant::now();
+        assert!(!network.remove_first_valid_subnetwork(&bad_ids));
+        let elapsed = start.elapsed();
+
+        assert!(elapsed < Duration::from_millis(500), "took {:?}", elapsed);
     }
 
     #[test]
