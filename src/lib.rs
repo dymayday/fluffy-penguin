@@ -6,7 +6,6 @@
 
 extern crate futures;
 extern crate rand;
-extern crate rayon;
 extern crate serde;
 extern crate tokio_threadpool;
 #[macro_use]
@@ -88,9 +87,7 @@ mod specimen {
         let mut gin: usize = specimen_origin.ann.genome.len() * 2;
         let mut nn_id: usize = specimen_origin.ann.genome.len();
         for _ in 0..30 {
-            let (gin_tmp, nn_id_tmp) = specimen_mutated
-                .structural_mutation(0.5, gin, nn_id)
-                .unwrap();
+            let (gin_tmp, nn_id_tmp) = specimen_mutated.structural_mutation(gin, nn_id);
             gin = gin_tmp;
             nn_id = nn_id_tmp;
             specimen_mutated.update_input(&input_vector);
@@ -118,6 +115,58 @@ mod network {
     use crate::cge::Network;
     use crate::cge::{Allele::*, Node};
     use fnv::FnvHashMap;
+
+    #[test]
+    fn bias_evaluates_to_its_weight() {
+        // N0[ I0, B ], α = 0, input 2: 2*0.5 + 0.25
+        let genome = vec![
+            Node::new(Neuron { id: 0 }, 1, 1.0, -1, 0),
+            Node::new(Input { label: 0 }, 2, 0.5, 1, 999),
+            Node::new(Bias, 3, 0.25, 1, 999),
+        ];
+        let mut net = Network {
+            genome,
+            input_map: vec![2.0],
+            neuron_map: vec![],
+            neuron_indices_map: FnvHashMap::default(),
+            output_size: 1,
+            alpha: 0.0,
+        };
+        assert_eq!(net.evaluate(), Some(vec![1.25]));
+        assert_eq!(format!("{}", net.genome[2]).trim(), "B");
+    }
+
+    #[test]
+    fn neuron_map_does_not_grow_with_neuron_ids() {
+        let genome = vec![
+            Node::new(Neuron { id: 1_000_000 }, 1, 1.0, 0, 0),
+            Node::new(Input { label: 0 }, 2, 1.0, 1, 999),
+        ];
+        let mut net = Network {
+            genome,
+            input_map: vec![1.0],
+            neuron_map: vec![],
+            neuron_indices_map: FnvHashMap::default(),
+            output_size: 1,
+            alpha: 1.0,
+        };
+        net.update();
+        assert!(net.neuron_map.len() <= 1);
+    }
+
+    #[test]
+    fn reset_state_zeroes_neuron_values() {
+        let mut net = Network::build_from_example();
+        net.evaluate();
+        assert!(net.genome.iter().any(|n| n.is_neuron() && n.value != 0.0));
+        net.reset_state();
+        assert!(net.genome.iter().filter(|n| n.is_neuron()).all(|n| n.value == 0.0));
+    }
+
+    #[test]
+    fn new_genes_get_a_usable_step_size() {
+        assert_eq!(Node::new(Input { label: 0 }, 1, 0.0, 1, 999).sigma, 0.1);
+    }
 
     #[test]
     fn evaluation_ann_from_example() {

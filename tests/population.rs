@@ -13,14 +13,10 @@ mod population {
         let input_size = 2;
         let output_size = 1;
 
-        // Create a new population with 10 individuals with 2 inputs, 1 output and a mutation
-        // probability of 10%.
-        let mut population = Population::new(population_size, 2, 1, 0.10);
-        // Next we set the 'lambda' attribute to a proper value, usually between half the
-        // population size and half of it.
-        population.set_lambda(10);
-        // And finally we set the 's rank' attribute.
-        population.set_s_rank(1.5);
+        // Create a new population with 10 individuals with 2 inputs and 1 output.
+        let mut population = Population::new(population_size, 2, 1);
+        // `evolve()` keeps at most `lambda` seeds (half the population by default).
+        population.set_lambda(5);
 
         let species_size = population.species.len();
         assert_eq!(species_size, population_size);
@@ -40,7 +36,7 @@ mod population {
 
         let file_name = "/tmp/pop_test.bc";
         let population_size: usize = 10;
-        let mut population = Population::new(population_size, 2, 1, 0.10);
+        let mut population = Population::new(population_size, 2, 1);
 
         // Build some random inputs to feed the model with.
         let inputs: Vec<[f32; 2]> = (0..population_size)

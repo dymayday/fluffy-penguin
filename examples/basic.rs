@@ -4,18 +4,8 @@ use fluffy_penguin::genetic_algorithm::individual::Specimen;
 use fluffy_penguin::genetic_algorithm::Population;
 use rayon::prelude::*;
 
-fn init_population(
-    population_size: usize,
-    input_size: usize,
-    output_size: usize,
-    mutation_probability: f32,
-) -> Population<f32> {
-    Population::new(
-        population_size,
-        input_size,
-        output_size,
-        mutation_probability,
-    )
+fn init_population(population_size: usize, input_size: usize, output_size: usize) -> Population<f32> {
+    Population::new(population_size, input_size, output_size)
 }
 
 /// returns the indices of the `n` minimum values
@@ -119,12 +109,9 @@ fn _basic() {
         population_size, // size of population
         2,               // nb of input node in each ANN
         1,               // nb of output node in each ANN
-        0.1,             // mutation probability
     );
 
     /* EVOLUTION */
-    let mut generation_counter: i64 = 0;
-    let cycle_per_structure = 500;
     loop {
         /* SELECTION */
         // Evalute each specimen against test data and then compute the fitness
@@ -154,60 +141,40 @@ fn _basic() {
 
         /* MUTATION */
         // ann mutation
-        if generation_counter % cycle_per_structure == 0 {
-            for specimen in population.species.iter_mut() {
-                specimen.parametric_mutation();
-            }
-        } else {
-            // population.exploration();
-            population.exploitation();
-        };
+        for specimen in population.species.iter_mut() {
+            specimen.parametric_mutation();
+        }
 
         println!("{:?}", scores);
-        generation_counter += 1;
     }
 }
 
 
-/// Test the algorithm on a simple math equation to prove the correctness of our algorithm.
+/// Fits `model_to_fit` with EANT2: weight tuning every cycle, a structure step every
+/// `cycle_per_structure` cycles. After each structure step, logs the best accepted specimen, the
+/// genome sizes and the timings. Exits with status 1 if the best accepted fitness ever decreases
+/// or fails to improve over generation 1.
 fn test_exploitation_correctness_on_basic_equation() {
-    use std::cmp::Ordering;
+    use std::time::{Duration, Instant};
 
     let export: bool = true;
-    // let export: bool = false;
 
-    let population_size: usize = 100;
-    // build population
-    let mut population = init_population(
-        population_size, // size of population
-        2,               // nb of input node in each ANN
-        1,               // nb of output node in each ANN
-        0.15,            // mutation probability
-    );
-    population
-        .set_s_rank(2.0)
-        .set_lambda((population_size / 2) as usize);
+    let population_size: usize = 20;
+    let cycle_per_structure: usize = 50;
+    let generations: usize = 200;
+    let mut population = init_population(population_size, 2, 1);
 
-    /* EVOLUTION */
-    let mut generation_counter: i64 = 0;
-    let cycle_per_structure = 250;
-    let cycle_stop: usize = 2_000;
+    let mut first_best: Option<f32> = None;
+    let mut prev_best = f32::NEG_INFINITY;
+    let mut score_time = Duration::default();
+    for cycle in 1..=generations * cycle_per_structure {
+        // Try new weights.
+        population.exploitation();
 
-
-    for cycle in 0..cycle_stop {
-        // Lookup for some better weights.
-        if generation_counter % cycle_per_structure == 0 {
-            population.exploration();
-        } else {
-            population.exploitation();
-        }
-
-        generation_counter += 1;
-
+        let start = Instant::now();
         let scores: Vec<f32> = population
             .species
             .par_iter()
-            // .map(|specimen| 100.0 * compute_specimen_score(specimen))
             .map(|specimen| {
                 let score: f32 = 100.0 * compute_specimen_score(specimen);
                 if score.is_finite() && score < 999.0 {
@@ -217,30 +184,61 @@ fn test_exploitation_correctness_on_basic_equation() {
                 }
             })
             .collect();
+        score_time += start.elapsed();
 
-        // Update fitness of each specimen.
         // High score needs to represent a better fitness.
         for (specimen, score) in population.species.iter_mut().zip(&scores) {
             specimen.fitness = -score;
         }
 
-        // Selection phase.
-        // Skip last useless evolution because it resets the fitness of all
-        // the specimens in the population and messes up with the export laster on.
-        if cycle + 1 < cycle_stop {
+        if cycle % cycle_per_structure == 0 {
+            let start = Instant::now();
             population.evolve();
+            let us_per_evolve = start.elapsed().as_secs_f64() * 1e6;
+            let us_per_score =
+                score_time.as_secs_f64() * 1e6 / (cycle_per_structure * population_size) as f64;
+            score_time = Duration::default();
+
+            let generation = cycle / cycle_per_structure;
+            let best = &population.species[0];
+            let lengths: Vec<usize> = population.species.iter().map(|s| s.ann.genome.len()).collect();
+            println!(
+                "gen {:>4} best_fitness {:.6} best_error {:.6} best_len {} mean_len {:.1} max_len {} us_per_score {:.1} us_per_evolve {:.1}",
+                generation,
+                best.fitness,
+                -best.fitness,
+                best.ann.genome.len(),
+                lengths.iter().sum::<usize>() as f32 / lengths.len() as f32,
+                lengths.iter().max().unwrap(),
+                us_per_score,
+                us_per_evolve,
+            );
+
+            if first_best.is_none() {
+                first_best = Some(best.fitness);
+            }
+            if !best.fitness.is_finite() || best.fitness < prev_best {
+                eprintln!(
+                    "gate failed at gen {}: best fitness {} after {}",
+                    generation, best.fitness, prev_best
+                );
+                std::process::exit(1);
+            }
+            prev_best = best.fitness;
         }
+    }
 
+    let final_error = -population.species[0].fitness;
+    // 100 x MSE of the best accepted specimen.
+    println!("final best_error {:.6}", final_error);
 
-        let best_score = scores
-            .iter()
-            .min_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Greater))
-            .unwrap();
-        let mean_score: f32 = scores.iter().sum::<f32>() / population_size as f32;
-        println!(
-            "[{:>5}], best RMSE = {:.6} , mean = {:.6}",
-            generation_counter, best_score, mean_score
+    let first_error = -first_best.expect("at least one generation ran");
+    if !(final_error < first_error) {
+        eprintln!(
+            "gate failed: final best_error {:.6} did not improve over gen 1 {:.6}",
+            final_error, first_error
         );
+        std::process::exit(1);
     }
 
     if export {

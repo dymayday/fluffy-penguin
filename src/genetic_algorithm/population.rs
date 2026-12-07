@@ -1,96 +1,91 @@
-//! Population doc string.
+//! A population of Specimens, evolved with EANT2's structure search.
 
+use crate::cge::{Allele, TopologyKey};
 use crate::error::*;
 use crate::genetic_algorithm::individual::Specimen;
-use rand::{seq::SliceRandom, thread_rng, Rng};
-use rayon::prelude::*;
+use rand::{seq::index, seq::SliceRandom, thread_rng, Rng};
+use std::cmp::Ordering;
+use std::collections::HashSet;
 
 
 /// The number of concurrent process used during the visualisation export phase to SVG.
 const EXPORT_CPU_COUNT: usize = 4;
-
-/// Rank base selection parameter.
-/// The usual formula for calculating the selection probability for linear
-/// ranking schemes is parameterised by a value s (1 < s ≤ 2).
-/// This parameter controls wether or not the worst Specimen should have a chance to be in
-/// the mating pool. s = 2 means a really low chance.
-const S_RANK: f32 = 2.0;
-// const S_RANK: f32 = 1.5;
+/// Default probability that a child is the crossover of two seeds rather than a mutated seed.
+const DEFAULT_CROSSOVER_RATE: f32 = 0.5;
+/// Attempts at a child with a new structure, then as many mutation-only attempts, before the
+/// last one is kept anyway.
+const CHILD_TRIES: usize = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Population<T> {
     pub species: Vec<Specimen<T>>,
     pub generation_counter: usize,
-    /// The structural mutation probability 'pm', which is usually set between 5 and 10%.
-    pub pm: T,
-    /// Global Innovation Number.
+    /// The largest Global Innovation Number in use.
     gin: usize,
     /// The unique ID of the next new Neuron added to the linear genome by structural mutation.
     nn_id: usize,
-    /// This determines how many individuals will take part in the mating pool.
+    /// The maximum number of seeds `evolve()` keeps.
     lambda: usize,
-    /// This parameter controls wether or not the worst Specimen should have a chance to be in
-    /// the mating pool. s = 2 means a really low chance.
-    s_rank: f32,
+    /// Probability that a child comes from crossover.
+    crossover_rate: f32,
 }
 
 
 impl Population<f32> {
-    pub fn new(
-        population_size: usize,
-        input_size: usize,
-        output_size: usize,
-        mutation_probability: f32,
-    ) -> Self {
-        let species: Vec<Specimen<f32>> = (0..population_size)
-            .map(|_| Specimen::new(input_size, output_size))
-            .collect();
-        let gin: usize = species[0].ann.genome.last().unwrap().gin;
-
-        Population {
-            species,
-            generation_counter: 0,
-            pm: mutation_probability,
-            gin,
-            nn_id: output_size,
-            lambda: population_size,
-            s_rank: S_RANK,
-        }
+    /// A population of minimal networks: one Neuron per output, connected to every input.
+    pub fn new(population_size: usize, input_size: usize, output_size: usize) -> Self {
+        assert!(population_size >= 2, "population size should be >= 2.");
+        assert!(input_size >= 1, "input size should be >= 1.");
+        assert!(output_size >= 1, "output size should be >= 1.");
+        Population::from_species(
+            (0..population_size)
+                .map(|_| Specimen::new(input_size, output_size))
+                .collect(),
+        )
     }
 
 
     /// New population of only specimen from the example.
-    pub fn new_from_example(population_size: usize, mutation_probability: f32) -> Self {
-        let species: Vec<Specimen<f32>> = (0..population_size)
-            .map(|_| Specimen::new_from_example())
-            .collect();
+    pub fn new_from_example(population_size: usize) -> Self {
+        assert!(population_size >= 2, "population size should be >= 2.");
+        Population::from_species((0..population_size).map(|_| Specimen::new_from_example()).collect())
+    }
 
-        Population {
+
+    fn from_species(species: Vec<Specimen<f32>>) -> Self {
+        let lambda = species.len() / 2;
+        let mut population = Population {
             species,
             generation_counter: 0,
-            pm: mutation_probability,
-            gin: 11,
-            nn_id: 4,
-            lambda: population_size,
-            s_rank: S_RANK,
-        }
+            gin: 0,
+            nn_id: 0,
+            lambda,
+            crossover_rate: DEFAULT_CROSSOVER_RATE,
+        };
+        population.reset_counters();
+        population
     }
 
 
-    /// Update the default 's rank' base selection parameter.
-    /// The usual formula for calculating the selection probability for linear
-    /// ranking schemes is parameterised by a value s (1 < s ≤ 2).
-    /// This parameter controls wether or not the worst Specimen should have a chance to be in
-    /// the mating pool. s = 2 means a really low chance.
-    pub fn with_s_rank(mut self, s_rank: f32) -> Self {
-        self.s_rank = s_rank;
-        self
+    /// Sets the counters from the genomes: the largest gin, and the largest Neuron id + 1.
+    fn reset_counters(&mut self) {
+        let genes = || self.species.iter().flat_map(|s| s.ann.genome.iter());
+        let gin = genes().map(|n| n.gin).max().unwrap_or(0);
+        let nn_id = genes()
+            .filter_map(|n| match n.allele {
+                Allele::Neuron { id } => Some(id + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0);
+        self.gin = gin;
+        self.nn_id = nn_id;
     }
 
 
-    /// Updates the parameter which determines how many individuals will take part in the mating pool.
-    pub fn with_lambda(mut self, lamba: usize) -> Self {
-        self.lambda = lamba;
+    /// Sets the maximum number of seeds `evolve()` keeps. It defaults to half the population.
+    pub fn with_lambda(mut self, lambda: usize) -> Self {
+        self.set_lambda(lambda);
         self
     }
 
@@ -119,302 +114,152 @@ impl Population<f32> {
     }
 
 
-    /// Modify the default Rank base selection parameter.
-    /// The usual formula for calculating the selection probability for linear
-    /// ranking schemes is parameterised by a value 1 < s ≤ 2.
-    /// This parameter controls wether or not the worst Specimen should have a chance to be in
-    /// the mating pool. s = 2 means a really low chance.
-    pub fn set_s_rank(&mut self, s: f32) -> &mut Self {
-        assert!(1.0 < s, "s value should be: 1 < s ≤ 2");
-        assert!(s <= 2.0, "s value should be: 1 < s ≤ 2");
-        self.s_rank = s;
+    /// Sets the maximum number of seeds `evolve()` keeps. It defaults to half the population.
+    pub fn set_lambda(&mut self, lambda: usize) -> &mut Self {
+        assert!(lambda >= 1, "lambda should be >= 1.");
+        self.lambda = lambda;
         self
     }
 
 
-    /// Sets the default lamba value.
-    /// This determines how many individuals will take part in the mating pool
-    /// and should be <= population size.
-    pub fn set_lambda(&mut self, lamba: usize) -> &mut Self {
-        assert!(
-            lamba <= self.species.len(),
-            "lamba should be <= population size."
-        );
-        self.lambda = lamba;
+    /// Sets the probability that a child is the crossover of two seeds; 0 turns crossover off.
+    pub fn set_crossover_rate(&mut self, rate: f32) -> &mut Self {
+        assert!((0.0..=1.0).contains(&rate), "crossover rate should be in [0, 1].");
+        self.crossover_rate = rate;
         self
     }
 
 
-    /// The exploitation phase researches the optimal weight of each Node in the current artificial
-    /// neural network.
+    /// Weight tuning, one (1+1) step per specimen: keeps or reverts the last try depending on its
+    /// score, clears the recurrent state, then proposes new weights. Score every specimen after
+    /// each call, with scores that stay comparable from one call to the next.
     pub fn exploitation(&mut self) {
-        // Parametric exploitation of ever specimen in our population.
         for specimen in &mut self.species {
-            specimen.parametric_mutation();
+            specimen.exploit();
         }
     }
 
 
-    /// Exploration of structures is accomplished by structural mutation which is performed at
-    /// larger timescale. It is used to create new species or introduce new structures. From each
-    /// of the existing structures, a new structure is formed and added to the existing ones. The
-    /// weights of the newly acquired structural parts of the new structure are initialized to zero
-    /// so as not to form(get) a new structure whose fitness value is less than its parent.
-    pub fn exploration(&mut self) {
-        let mut gin = self.gin;
-        let mut nn_id = self.nn_id;
-
-        for specimen in &mut self.species {
-            let (gin_tmp, nn_id_tmp) = specimen
-                .structural_mutation(self.pm, gin, nn_id)
-                .unwrap_or((gin, nn_id));
-            gin = gin_tmp;
-            nn_id = nn_id_tmp;
-        }
-        self.gin = gin;
-        self.nn_id = nn_id;
-    }
-
-
-    /// Apply evolution to our population by selection and reproduction.
+    /// EANT2's structure step. Settles every specimen's last try, keeps up to `lambda` seeds
+    /// (best accepted fitness first, then the shortest genome; at most 1 copy of a structure and
+    /// 2 similar ones), and refills the population with children one structural change away
+    /// from a seed. Does nothing but settle when fewer than 2 specimens exist or none is scored.
     pub fn evolve(&mut self) {
-        self.generation_counter += 1;
-        let _ = &self.clean_fitness();
-        let _ = &self.sort_species_by_fitness();
-
-        let mating_pool: Vec<Specimen<f32>> =
-            Population::selection(&self.species, self.lambda, self.s_rank);
-
-        // self.crossover(&mating_pool);
-        self.par_crossover(&mating_pool);
-    }
-
-    /// Selection process using Stochastic Universal Sampling by default.
-    fn selection(species: &[Specimen<f32>], lambda: usize, s_rank: f32) -> Vec<Specimen<f32>> {
-        Population::stochastic_universal_sampling_selection(species, lambda, s_rank)
-    }
-
-
-    /// Stochastic Universal Sampling is a simple, single phase, O(N) sampling algorithm. It is
-    /// zero biased, has Minimum Spread and will achieve all N sanples in a single traversal.
-    /// However, the algorithm is strictly sequential.
-    pub fn stochastic_universal_sampling_selection(
-        species: &[Specimen<f32>],
-        lambda: usize,
-        s_rank: f32,
-    ) -> Vec<Specimen<f32>> {
-        let ranking_vector: Vec<f32> = Population::ranking_selection(species, s_rank);
-
-        let mut cumulative_probability_distribution: Vec<f32> =
-            Vec::with_capacity(ranking_vector.len());
-        let mut cumsum: f32 = 0.0;
-        for rank in ranking_vector {
-            cumsum += rank;
-            cumulative_probability_distribution.push(cumsum);
+        self.species.iter_mut().for_each(|s| s.settle());
+        let size = self.species.len();
+        if size < 2 || self.species.iter().all(|s| s.fitness.is_nan()) {
+            return;
         }
 
-        let mut specimen_index: usize = 0;
-        let mut i: usize = 0;
-        let mut r: f32 = thread_rng().gen_range(0.0, 1.0 / lambda as f32);
-
-        let mut mating_pool: Vec<Specimen<f32>> = Vec::with_capacity(species.len());
-
-        while specimen_index < lambda {
-            while r <= cumulative_probability_distribution[i] {
-                mating_pool.push(species[i].clone());
-                r += 1.0 / lambda as f32;
-                specimen_index += 1;
-            }
-
-            i += 1;
-        }
-
-        mating_pool
-    }
-
-
-    /// For good number of selection method in genetic algorithm, the fitness needs to be > 0, so
-    /// we up each individual fitness in the population by the absolut value of the lowest fitness.
-    fn clean_fitness(&mut self) {
-        use std::cmp::Ordering;
-
-        let lowest_fitness: f32 = *self
-            .species
-            .iter()
-            .map(|s| {
-                if s.fitness.is_finite() {
-                    s.fitness
-                } else {
-                    -999.0
-                }
-            })
-            .collect::<Vec<f32>>()
-            .iter()
-            .min_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Greater))
-            .unwrap_or(&0.0);
-
-        if lowest_fitness < 0.0 {
-            for mut specimen in &mut self.species {
-                specimen.fitness += lowest_fitness.abs();
-            }
-        }
-    }
-
-
-    /// Sort Specimen by their fitness value.
-    pub fn sort_species_by_fitness(&mut self) {
-        let _ = &self.species.sort_by_key(|k| k.fitness as i32);
-    }
-
-
-    /// Ranking Selection.
-    fn ranking_selection(species: &[Specimen<f32>], s: f32) -> Vec<f32> {
-        let population_size: usize = species.len();
-        let mu: f32 = population_size as f32;
-
-        let mut ranking_vector: Vec<f32> = Vec::with_capacity(population_size);
-
-        for i in 0..population_size {
-            ranking_vector
-                .push(((2.0 - s) / mu) + ((2.0 * i as f32 * (s - 1.0)) / (mu * (mu - 1.0))));
-        }
-
-        ranking_vector
-    }
-
-
-    /// Crossover is the main method of reproduction of our genetic algorithm.
-    fn _crossover(&mut self, mating_pool: &[Specimen<f32>]) {
-        let offspring_size: usize = self.species.len();
-        let mut offspring_vector: Vec<Specimen<f32>> = Vec::with_capacity(offspring_size);
-
-        // here we need 2 pool of shuffle mating index to make them randomly have babies with
-        // each other.
-        let mating_pool_size: usize = mating_pool.len();
-
-        while offspring_vector.len() < offspring_size {
-            let mut shuffled_mating_pool_index_1: Vec<usize> = Vec::with_capacity(mating_pool_size);
-            let mut shuffled_mating_pool_index_2: Vec<usize> = Vec::with_capacity(mating_pool_size);
-
-            for i in 0..mating_pool_size {
-                if mating_pool[i].fitness.is_finite() {
-                    shuffled_mating_pool_index_1.push(i);
-                    shuffled_mating_pool_index_2.push(i);
-                }
-            }
-
-            shuffled_mating_pool_index_1.shuffle(&mut thread_rng());
-            shuffled_mating_pool_index_2.shuffle(&mut thread_rng());
-
-            for (i, j) in shuffled_mating_pool_index_1
-                .iter()
-                .zip(shuffled_mating_pool_index_2.iter())
-            {
-                if offspring_vector.len() == offspring_size {
+        let seeds: Vec<Specimen<f32>> = Population::select_seeds(&self.species, self.lambda.min(size - 1))
+            .into_iter()
+            .map(|k| self.species[k].clone())
+            .collect();
+        let mut structures: HashSet<TopologyKey> = seeds.iter().map(|s| s.ann.topology_key()).collect();
+        let mut children: Vec<Specimen<f32>> = Vec::with_capacity(size - seeds.len());
+        let max_tries = self.child_try_limit(seeds.len());
+        while seeds.len() + children.len() < size {
+            let mut child = self.make_child(&seeds, self.crossover_rate);
+            let mut key = child.ann.topology_key();
+            for attempt in 1..max_tries {
+                if !structures.contains(&key) {
                     break;
                 }
-
-                let father: &Specimen<f32>;
-                let mother: &Specimen<f32>;
-
-                if mating_pool[*i].fitness >= mating_pool[*j].fitness {
-                    father = &mating_pool[*i];
-                    mother = &mating_pool[*j];
-                } else {
-                    father = &mating_pool[*j];
-                    mother = &mating_pool[*i];
-                }
-
-
-                let mut offspring: Specimen<f32> = Specimen::crossover(father, mother);
-
-                if offspring.ann.is_valid() {
-                    offspring_vector.push(offspring);
-                } else {
-                    use std::io::{stderr, Write};
-                    writeln!(
-                        stderr(),
-                        "father {} and mother {} failed to reproduce.",
-                        father.fitness,
-                        mother.fitness
-                    )
-                    .expect("Fail to write to 'stderr'");
-                }
+                // Crossovers of the same seeds can keep rebuilding one union: after CHILD_TRIES
+                // duplicates, only mutations are tried.
+                let crossover_rate = if attempt < CHILD_TRIES { self.crossover_rate } else { 0.0 };
+                child = self.make_child(&seeds, crossover_rate);
+                key = child.ann.topology_key();
             }
+            structures.insert(key);
+            children.push(child);
         }
 
-        self.species = offspring_vector;
+        self.species = seeds.into_iter().chain(children).collect();
+        self.generation_counter += 1;
     }
 
 
-    /// Crossover is the main method of reproduction of our genetic algorithm.
-    fn par_crossover(&mut self, mating_pool: &[Specimen<f32>]) {
-        let offspring_size: usize = self.species.len();
-        let mut offspring_vector: Vec<Specimen<f32>> = Vec::with_capacity(offspring_size);
+    /// The indices of the seeds, best first. Only scored specimens are ranked: fitness descending,
+    /// then shorter genome, then current order. A specimen is skipped if a seed already has its
+    /// structure, or if 2 seeds are already similar to it.
+    fn select_seeds(species: &[Specimen<f32>], max: usize) -> Vec<usize> {
+        let mut ranked: Vec<usize> = (0..species.len()).filter(|&k| !species[k].fitness.is_nan()).collect();
+        ranked.sort_by(|&a, &b| {
+            species[b]
+                .fitness
+                .partial_cmp(&species[a].fitness)
+                .expect("NaN is filtered out")
+                .then(species[a].ann.genome.len().cmp(&species[b].ann.genome.len()))
+        });
 
-        // here we need 2 pool of shuffle mating index to make them randomly have babies with
-        // each other.
-        let mating_pool_size: usize = mating_pool.len();
-
-        while offspring_vector.len() < offspring_size {
-            let mut shuffled_mating_pool_index_1: Vec<usize> = Vec::with_capacity(mating_pool_size);
-            let mut shuffled_mating_pool_index_2: Vec<usize> = Vec::with_capacity(mating_pool_size);
-
-            for i in 0..mating_pool_size {
-                if mating_pool[i].fitness.is_finite() {
-                    shuffled_mating_pool_index_1.push(i);
-                    shuffled_mating_pool_index_2.push(i);
-                }
+        let mut seeds: Vec<(usize, TopologyKey)> = Vec::with_capacity(max);
+        for k in ranked {
+            if seeds.len() == max {
+                break;
             }
-
-            shuffled_mating_pool_index_1.shuffle(&mut thread_rng());
-            shuffled_mating_pool_index_2.shuffle(&mut thread_rng());
-
-            let mut offspring_vector_tmp: Vec<Specimen<f32>> = shuffled_mating_pool_index_1
-                .par_iter()
-                .zip(shuffled_mating_pool_index_2.par_iter())
-                .map(|(i, j)| {
-                    if offspring_vector.len() == offspring_size {
-                        None
-                    } else {
-                        let father: &Specimen<f32>;
-                        let mother: &Specimen<f32>;
-
-                        if mating_pool[*i].fitness >= mating_pool[*j].fitness {
-                            father = &mating_pool[*i];
-                            mother = &mating_pool[*j];
-                        } else {
-                            father = &mating_pool[*j];
-                            mother = &mating_pool[*i];
-                        }
-
-                        let mut offspring: Specimen<f32> = Specimen::crossover(father, mother);
-
-                        if offspring.ann.is_valid() {
-                            Some(offspring)
-                        } else {
-                            use std::io::{stderr, Write};
-                            writeln!(
-                                stderr(),
-                                "father {} and mother {} failed to reproduce.",
-                                father.fitness,
-                                mother.fitness
-                            )
-                            .expect("Fail to write to 'stderr'");
-                            None
-                        }
-                    }
-                })
-                .collect::<Vec<Option<Specimen<f32>>>>()
-                .iter()
-                .filter_map(|s| s.to_owned())
-                .collect();
-
-            offspring_vector.append(&mut offspring_vector_tmp);
+            let key = species[k].ann.topology_key();
+            let copy = seeds.iter().any(|(_, seed)| *seed == key);
+            let similar = seeds.iter().filter(|(_, seed)| seed.is_similar(&key)).count();
+            if !copy && similar < 2 {
+                seeds.push((k, key));
+            }
         }
+        seeds.into_iter().map(|(k, _)| k).collect()
+    }
 
-        // If there is more offspring than we want, we simply skip the last ones.
-        self.species = offspring_vector[..offspring_size].to_vec();
+
+    /// The crossover of `a` and `b`, unless it is invalid or grew more than one structural
+    /// change could have (one sub-network: 1 + input count genes) beyond its longer parent.
+    fn crossover_child(a: &Specimen<f32>, b: &Specimen<f32>) -> Option<Specimen<f32>> {
+        let child = Specimen::crossover(a, b);
+        let limit = a.ann.genome.len().max(b.ann.genome.len()) + 1 + a.ann.input_map.len();
+        if child.ann.genome.len() <= limit && child.ann.is_valid() {
+            Some(child)
+        } else {
+            None
+        }
+    }
+
+
+    /// Maximum attempts to draw a non-duplicate child. The extra mutation-only phase only runs
+    /// when crossover can actually happen (`crossover_rate > 0` and at least two seeds).
+    fn child_try_limit(&self, seed_count: usize) -> usize {
+        if self.crossover_rate > 0.0 && seed_count >= 2 {
+            2 * CHILD_TRIES
+        } else {
+            CHILD_TRIES
+        }
+    }
+
+
+    /// A child of the seeds: a crossover of two of them with probability `crossover_rate`,
+    /// otherwise (or if that crossover is rejected) one seed with one structural mutation.
+    fn make_child(&mut self, seeds: &[Specimen<f32>], crossover_rate: f32) -> Specimen<f32> {
+        let mut rng = thread_rng();
+        if seeds.len() >= 2 && rng.gen_bool(f64::from(crossover_rate)) {
+            let pair = index::sample(&mut rng, seeds.len(), 2);
+            if let Some(child) = Population::crossover_child(&seeds[pair.index(0)], &seeds[pair.index(1)]) {
+                return child;
+            }
+        }
+        let mut child = seeds.choose(&mut rng).expect("evolve keeps at least one seed").clone();
+        // The counters move even if `evolve` redraws this child, so no gin or id is reused.
+        let (gin, nn_id) = child.structural_mutation(self.gin, self.nn_id);
+        self.gin = gin;
+        self.nn_id = nn_id;
+        child
+    }
+
+
+    /// Sort Specimen by their fitness value, ascending, unscored (NaN) first.
+    pub fn sort_species_by_fitness(&mut self) {
+        self.species.sort_by(|a, b| match (a.fitness.is_nan(), b.fitness.is_nan()) {
+            (true, true) => Ordering::Equal,
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => a.fitness.partial_cmp(&b.fitness).expect("not NaN"),
+        });
     }
 
 
@@ -485,5 +330,467 @@ impl Population<f32> {
         let stream = BufReader::new(File::open(file_name)?);
 
         Ok(deserialize_from(stream)?)
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cge::genes::{b, i, jr, n};
+    use crate::cge::{Allele, Network, Node};
+    use std::collections::HashMap;
+
+    fn pop(size: usize, inputs: usize, outputs: usize) -> Population<f32> {
+        Population::new(size, inputs, outputs)
+    }
+
+    /// A 1-input, 1-output specimen around a fixture genome, every weight at 0.5.
+    fn spec(genome: Vec<Node<f32>>, fitness: f32) -> Specimen<f32> {
+        let mut s = Specimen::new(1, 1);
+        s.ann = Network::from_genome(genome, 1, 1);
+        for node in s.ann.genome.iter_mut() {
+            node.w = 0.5;
+        }
+        s.fitness = fitness;
+        s
+    }
+
+    /// `population` with its species swapped for fixtures, and its counters above them.
+    fn with_species(mut population: Population<f32>, species: Vec<Specimen<f32>>) -> Population<f32> {
+        population.species = species;
+        population.reset_counters();
+        population
+    }
+
+    // Fixtures share N0 = g1 and its I0 = g2; every other gene has its own gin.
+    fn a() -> Vec<Node<f32>> {
+        vec![n(0, 1, 1, 0), i(0, 2)]
+    }
+    fn with_bias() -> Vec<Node<f32>> {
+        vec![n(0, 1, 2, 0), i(0, 2), b(3)]
+    }
+    fn with_jr() -> Vec<Node<f32>> {
+        vec![n(0, 1, 2, 0), i(0, 2), jr(0, 4, 1)]
+    }
+    fn with_hidden(id: usize, gin: usize) -> Vec<Node<f32>> {
+        vec![n(0, 1, 2, 0), i(0, 2), n(id, gin, 1, 1), i(0, gin + 1)]
+    }
+
+    fn params(s: &Specimen<f32>) -> Vec<(f32, f32)> {
+        s.ann.genome.iter().map(|n| (n.w, n.sigma)).collect()
+    }
+
+    fn dirty(s: &mut Specimen<f32>) {
+        s.update_input(&vec![1.0; s.ann.input_map.len()]);
+        s.evaluate();
+        assert!(s.ann.genome.iter().any(|n| n.is_neuron() && n.value != 0.0), "fixture not dirty");
+    }
+
+    fn all_clean(population: &Population<f32>) -> bool {
+        population.species.iter().flat_map(|s| s.ann.genome.iter()).filter(|n| n.is_neuron()).all(|n| n.value == 0.0)
+    }
+
+    fn max_len(population: &Population<f32>) -> usize {
+        population.species.iter().map(|s| s.ann.genome.len()).max().unwrap()
+    }
+
+    /// The seeds `evolve()` kept: the scored specimens at the front.
+    fn seed_count(population: &Population<f32>) -> usize {
+        population.species.iter().take_while(|s| !s.fitness.is_nan()).count()
+    }
+
+    fn score_all(population: &mut Population<f32>, fitness: f32) {
+        for s in population.species.iter_mut() {
+            s.fitness = fitness;
+        }
+    }
+
+    #[test]
+    fn seeds_respect_caps_and_rank() {
+        let species = vec![
+            spec(a(), 1.0),
+            spec(a(), 0.9),
+            spec(with_bias(), 0.8),
+            spec(with_jr(), 0.7),
+            spec(with_hidden(1, 5), 0.6),
+            // A new neuron-id set: it would be picked if NaN were not excluded.
+            spec(with_hidden(5, 9), f32::NAN),
+        ];
+        assert_eq!(Population::select_seeds(&species, 5), vec![0, 2, 4]);
+    }
+
+    #[test]
+    fn ranking_breaks_exact_ties_by_length_and_handles_infinities() {
+        let tie = vec![spec(with_hidden(1, 5), 1.0), spec(a(), 1.0)];
+        assert_eq!(Population::select_seeds(&tie, 2), vec![1, 0]);
+
+        let infinities = vec![
+            spec(a(), f32::NEG_INFINITY),
+            spec(with_hidden(1, 5), f32::INFINITY),
+            spec(with_hidden(2, 7), 0.0),
+        ];
+        assert_eq!(Population::select_seeds(&infinities, 3), vec![1, 2, 0]);
+
+        let mut population = pop(6, 1, 1);
+        let fitnesses = [0.9, 0.1, f32::NAN, -0.5, f32::INFINITY, f32::NEG_INFINITY];
+        for (s, &f) in population.species.iter_mut().zip(&fitnesses) {
+            s.fitness = f;
+        }
+        population.sort_species_by_fitness();
+        let sorted: Vec<f32> = population.species.iter().map(|s| s.fitness).collect();
+        assert!(sorted[0].is_nan());
+        assert_eq!(sorted[1..].to_vec(), vec![f32::NEG_INFINITY, -0.5, 0.1, 0.9, f32::INFINITY]);
+    }
+
+    #[test]
+    fn evolve_returns_early_when_nothing_is_scored() {
+        let species = vec![a(), with_bias(), with_hidden(1, 5), with_hidden(2, 7)];
+        let mut population = with_species(pop(4, 1, 1), species.into_iter().map(|g| spec(g, f32::NAN)).collect());
+        population.species.iter_mut().for_each(dirty);
+        let keys: Vec<_> = population.species.iter().map(|s| s.ann.topology_key()).collect();
+
+        population.evolve();
+
+        assert_eq!(population.species.iter().map(|s| s.ann.topology_key()).collect::<Vec<_>>(), keys);
+        assert_eq!(population.generation_counter, 0);
+        assert!(all_clean(&population));
+    }
+
+    #[test]
+    fn evolve_settles_a_lone_dirty_specimen() {
+        let mut population = pop(2, 1, 1);
+        population.species.truncate(1);
+        let s = &mut population.species[0];
+        s.ann.genome.iter_mut().for_each(|n| n.w = 0.5);
+        s.fitness = 1.0;
+        s.settle();
+        let (accepted, key) = (params(s), s.ann.topology_key());
+        for node in s.ann.genome.iter_mut() {
+            node.w += 0.5;
+            node.sigma = 0.3;
+        }
+        s.fitness = 0.5;
+        dirty(s);
+
+        population.evolve();
+
+        assert_eq!(population.species.len(), 1);
+        let s = &population.species[0];
+        assert_eq!(s.ann.topology_key(), key);
+        assert_eq!(params(s), accepted);
+        assert_eq!(s.fitness, 1.0);
+        assert!(all_clean(&population));
+        assert_eq!(population.generation_counter, 0);
+    }
+
+    #[test]
+    fn recurrent_state_is_reset() {
+        let self_loop = || {
+            let mut s = Specimen::new(1, 1);
+            s.ann = Network::from_genome(vec![n(0, 1, 2, 0), i(0, 2), jr(0, 3, 1)], 1, 1);
+            s.ann.set_alpha(0.0);
+            s.update_input(&[1.0]);
+            s
+        };
+        // In place: 1 from a clean state, 2 from a dirty one.
+        let score = |s: &mut Specimen<f32>| s.evaluate()[0];
+        let mut population = with_species(pop(2, 1, 1), vec![self_loop(), self_loop()]);
+        for s in population.species.iter_mut() {
+            s.fitness = score(s);
+        }
+
+        population.evolve();
+
+        let first = &mut population.species[0];
+        assert!(first.ann.genome.iter().any(|n| n.allele == Allele::JumpRecurrent { source_id: 0 }));
+        let accepted = first.fitness;
+        assert_eq!(score(first), accepted);
+
+        assert!(first.ann.genome[0].value != 0.0, "fixture not dirty");
+        population.exploitation();
+        assert!(all_clean(&population));
+    }
+
+    #[test]
+    fn crossover_child_length_limit() {
+        let p = spec(with_hidden(1, 3), 1.0);
+        let q = spec(with_hidden(2, 5), 1.0);
+        let p_bias = spec(vec![n(0, 1, 2, 0), i(0, 2), n(1, 3, 2, 1), i(0, 4), b(7)], 1.0);
+        let q_bias = spec(vec![n(0, 1, 2, 0), i(0, 2), n(2, 5, 2, 1), i(0, 6), b(8)], 1.0);
+
+        // At the limit: 4 + 1 + 1 input.
+        assert_eq!(Population::crossover_child(&p, &q).map(|c| c.ann.genome.len()), Some(6));
+        // Over it: the union has 8 genes, the limit is 5 + 2 = 7.
+        assert!(Population::crossover_child(&p_bias, &q_bias).is_none());
+
+        let mut population = with_species(pop(2, 1, 1), vec![p_bias.clone(), q_bias.clone(), p.clone(), q.clone()]);
+        assert_eq!((population.gin, population.nn_id), (8, 3));
+        population.set_crossover_rate(1.0);
+
+        let fallback = population.make_child(&[p_bias.clone(), q_bias.clone()], 1.0);
+        assert!(fallback.ann.is_valid());
+        assert!(fallback.fitness.is_nan());
+        assert!(fallback.ann.genome.len() <= 7);
+        let key = fallback.ann.topology_key();
+        assert!(key != p_bias.ann.topology_key() && key != q_bias.ann.topology_key());
+
+        let union = population.make_child(&[p, q], 1.0);
+        assert_eq!(union.ann.genome.len(), 6);
+        let neurons: Vec<usize> = union.ann.topology_key().inputs.keys().copied().collect();
+        assert_eq!(neurons, vec![0, 1, 2]);
+    }
+
+    /// Every gene as (gin, allele, id of the Neuron it belongs to).
+    fn genes_with_parent(network: &Network<f32>) -> Vec<(usize, Allele, Option<usize>)> {
+        let parsed = network.parse().expect("valid genome");
+        let mut genes = Vec::new();
+        for neuron in &parsed {
+            let gene = &network.genome[neuron.index];
+            genes.push((gene.gin, gene.allele.clone(), neuron.parent));
+            for &(position, _) in &neuron.inputs {
+                let gene = &network.genome[position];
+                if !gene.is_neuron() {
+                    genes.push((gene.gin, gene.allele.clone(), Some(neuron.id)));
+                }
+            }
+        }
+        genes
+    }
+
+    #[test]
+    fn counters_never_reuse_a_gin() {
+        let mut population = Population::new_from_example(8);
+        assert_eq!((population.gin, population.nn_id), (13, 4));
+        let mut ledger: HashMap<usize, (Allele, Option<usize>)> = HashMap::new();
+        for s in &population.species {
+            for (gin, allele, parent) in genes_with_parent(&s.ann) {
+                ledger.insert(gin, (allele, parent));
+            }
+        }
+
+        for _ in 0..20 {
+            let (gin_before, nn_id_before) = (population.gin, population.nn_id);
+            population.exploitation();
+            score_all(&mut population, 0.0);
+            population.evolve();
+
+            assert!(population.gin >= gin_before && population.nn_id >= nn_id_before);
+            for s in &population.species {
+                assert!(s.ann.is_valid());
+                for (gin, allele, parent) in genes_with_parent(&s.ann) {
+                    match ledger.get(&gin) {
+                        Some(known) => assert_eq!(known, &(allele, parent), "gin {} reused", gin),
+                        None => {
+                            assert!(gin > gin_before, "new gin {} not above {}", gin, gin_before);
+                            ledger.insert(gin, (allele, parent));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn best_fitness_never_decreases() {
+        let points = [(-0.9_f32, 0.3_f32), (-0.4, -0.8), (0.0, 0.5), (0.6, -0.2), (0.9, 0.9)];
+        let score = |s: &Specimen<f32>| {
+            let mut s = s.clone();
+            let mse: f32 = points
+                .iter()
+                .map(|&(x, y)| {
+                    s.update_input(&[x, y]);
+                    (s.evaluate()[0] - (x * x + y * y) / 2.0).powi(2)
+                })
+                .sum::<f32>()
+                / points.len() as f32;
+            -mse
+        };
+        let mut population = pop(10, 2, 1);
+        let mut best = f32::NEG_INFINITY;
+        for _ in 0..50 {
+            population.exploitation();
+            for s in population.species.iter_mut() {
+                s.fitness = score(s);
+            }
+            population.evolve();
+            assert!(population.species[0].fitness >= best);
+            best = population.species[0].fitness;
+        }
+    }
+
+    #[test]
+    fn growth_is_bounded() {
+        let mut population = pop(20, 4, 2);
+        for _ in 0..100 {
+            population.exploitation();
+            for s in population.species.iter_mut() {
+                s.fitness = s.ann.genome.len() as f32;
+            }
+            let before = max_len(&population);
+            population.evolve();
+            assert!(max_len(&population) <= before + 5, "{} -> {}", before, max_len(&population));
+        }
+    }
+
+    #[test]
+    fn constant_fitness_never_grows_seeds() {
+        let mut population = pop(20, 4, 2);
+        let mut previous: Option<Vec<usize>> = None;
+        for _ in 0..300 {
+            population.exploitation();
+            score_all(&mut population, 0.0);
+            population.evolve();
+            let count = seed_count(&population);
+            let mut lengths: Vec<usize> = population.species[..count].iter().map(|s| s.ann.genome.len()).collect();
+            lengths.sort();
+            if let Some(previous) = &previous {
+                assert_eq!(count, 10);
+                assert!(lengths.iter().zip(previous).all(|(now, before)| now <= before), "{:?} -> {:?}", previous, lengths);
+            }
+            if count == 10 {
+                previous = Some(lengths);
+            }
+        }
+        assert!(previous.is_some(), "the 10 seed slots never filled");
+    }
+
+    #[test]
+    fn evolve_without_scoring_keeps_accepted_weights() {
+        let mut population = pop(6, 2, 1);
+        score_all(&mut population, 1.0);
+        population.evolve();
+        let seeds = seed_count(&population);
+        let snapshot: Vec<_> = population.species[..seeds].iter().map(params).collect();
+
+        population.exploitation();
+        for (s, accepted) in population.species[..seeds].iter().zip(&snapshot) {
+            assert!(s.fitness.is_nan());
+            assert!(&params(s) != accepted, "no proposal was made");
+        }
+        population.evolve();
+
+        for (s, accepted) in population.species[..seeds].iter().zip(&snapshot) {
+            assert_eq!(&params(s), accepted);
+            assert_eq!(s.fitness, 1.0);
+        }
+    }
+
+    #[test]
+    fn wide_network_evolves() {
+        let mut population = pop(4, 784, 10);
+        for _ in 0..3 {
+            population.exploitation();
+            score_all(&mut population, 0.0);
+            let before = max_len(&population);
+            population.evolve();
+            assert!(population.species.iter().all(|s| s.ann.is_valid()));
+            assert!(max_len(&population) <= before + 785);
+        }
+    }
+
+    #[test]
+    fn shrunk_population_refills() {
+        let species = vec![spec(a(), 1.0), spec(with_hidden(1, 5), 0.9), spec(with_hidden(2, 7), 0.8)];
+        let keys: Vec<_> = species[..2].iter().map(|s| s.ann.topology_key()).collect();
+        let mut population = with_species(pop(20, 1, 1), species);
+
+        population.evolve();
+
+        assert_eq!(population.species.len(), 3);
+        assert_eq!(seed_count(&population), 2);
+        assert_eq!(population.species[..2].iter().map(|s| s.ann.topology_key()).collect::<Vec<_>>(), keys);
+        assert!(population.species[2].fitness.is_nan());
+    }
+
+    #[test]
+    #[should_panic]
+    fn crossover_rate_above_one_panics() {
+        pop(2, 1, 1).set_crossover_rate(1.5);
+    }
+
+    #[test]
+    #[should_panic]
+    fn crossover_rate_nan_panics() {
+        pop(2, 1, 1).set_crossover_rate(f32::NAN);
+    }
+
+    #[test]
+    fn crossover_rate_one_does_not_stall() {
+        // `with_bias` contains `a`, so every crossover of the two rebuilds `with_bias`.
+        let seeds = vec![spec(a(), 1.0), spec(with_bias(), 1.0)];
+        let keys: Vec<_> = seeds.iter().map(|s| s.ann.topology_key()).collect();
+        let mut population = with_species(pop(4, 1, 1), seeds);
+        population.species.push(spec(a(), f32::NAN));
+        population.set_crossover_rate(1.0);
+
+        population.evolve();
+
+        assert_eq!(seed_count(&population), 2);
+        let child = population.species[2].ann.topology_key();
+        assert!(!keys.contains(&child), "the only child duplicates a seed");
+    }
+
+    #[test]
+    fn weight_tuning_improves_best_fitness() {
+        // Two-point target [(1.0 -> 2.0), (0.5 -> 1.5)]. No evolve(): the topology stays fixed, so
+        // only weight tuning can improve the best accepted fitness.
+        let points = [(1.0_f32, 2.0_f32), (0.5, 1.5)];
+        let score = |s: &mut Specimen<f32>| {
+            let mut copy = s.clone();
+            let mse: f32 = points
+                .iter()
+                .map(|&(x, y)| {
+                    copy.update_input(&[x]);
+                    (copy.evaluate()[0] - y).powi(2)
+                })
+                .sum::<f32>()
+                / points.len() as f32;
+            -mse
+        };
+        let mut population = pop(10, 1, 1);
+        let best = |population: &Population<f32>| {
+            population.species.iter().map(|s| s.fitness).fold(f32::NEG_INFINITY, f32::max)
+        };
+        let keys: Vec<_> = population.species.iter().map(|s| s.ann.topology_key()).collect();
+
+        // The first scores are the initial weights' (no proposal without an accepted state).
+        population.exploitation();
+        for s in population.species.iter_mut() {
+            s.fitness = score(s);
+        }
+        let first_best = best(&population);
+        for _ in 0..100 {
+            population.exploitation();
+            for s in population.species.iter_mut() {
+                s.fitness = score(s);
+            }
+        }
+        // Settle the last tries, so every fitness is an accepted one.
+        population.species.iter_mut().for_each(|s| s.settle());
+
+        assert_eq!(population.species.iter().map(|s| s.ann.topology_key()).collect::<Vec<_>>(), keys);
+        let final_best = best(&population);
+        assert!(
+            final_best > first_best,
+            "expected weight tuning to improve the best fitness: first={} final={}",
+            first_best,
+            final_best
+        );
+    }
+
+    #[test]
+    fn child_try_limit_only_doubles_when_crossover_can_run() {
+        let mut p = pop(4, 1, 1);
+        p.set_crossover_rate(0.0);
+        assert_eq!(p.child_try_limit(1), CHILD_TRIES);
+        assert_eq!(p.child_try_limit(2), CHILD_TRIES);
+
+        p.set_crossover_rate(0.5);
+        assert_eq!(p.child_try_limit(1), CHILD_TRIES);
+        assert_eq!(p.child_try_limit(2), 2 * CHILD_TRIES);
+
+        p.set_crossover_rate(1.0);
+        assert_eq!(p.child_try_limit(3), 2 * CHILD_TRIES);
     }
 }

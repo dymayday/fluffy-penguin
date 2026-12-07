@@ -50,44 +50,33 @@ use fluffy_penguin::genetic_algorithm::Population;
 let population_size: usize = 16;
 let input_size: usize = 8;
 let output_size: usize = 9;
-let mutation_probability: f32 = 0.05;
 
-let mut population: Population<f32> = Population::new(
-    population_size,
-    input_size,
-    output_size,
-    mutation_probability,
-);
+let mut population: Population<f32> = Population::new(population_size, input_size, output_size);
 
-let cycle_per_structure = 100;
+// Structure step every k cycles.
+let cycle_per_structure = 50;
 
-loop {
-    // You need to have some inputs to feed the ANNs with, and so evaluate the model base on this inputs.
-    let scores: Vec<f32> = population
-        .species
-        .iter()
-        .map(|specimen| compute_specimen_score(specimen))
-        .collect();
+for cycle in 1.. {
+    // Try new weights on every specimen.
+    population.exploitation();
 
-    // The score/fitness function is let to the user to implement, you only need to attribute the value to each individual when its computed.
-    // Update fitness of each specimen.
-    // High score needs to represent a better fitness.
-    for (specimen, score) in population.species.iter_mut().zip(&scores) {
-        specimen.fitness = -score;
+    // The score/fitness function is yours to implement: score every specimen after each
+    // exploitation(). A high value needs to represent a better fitness.
+    for specimen in population.species.iter_mut() {
+        specimen.fitness = compute_specimen_fitness(specimen);
     }
 
-    // You need to manually trigger the exploration (structural mutation) and exploitation (weights and connections optimization) phases
-    if population.generation_counter % cycle_per_structure == 0 {
-        population.exploration();
-    } else {
-        population.exploitation();
+    // EANT2's structure step: keep the best structures, add children one change away from them.
+    if cycle % cycle_per_structure == 0 {
+        population.evolve();
     }
-
-    // And trigger the evolution process
-    population.evolve();
 }
-
 ```
+
+A few rules keep the search honest:
+- Use k ≥ 2, so each new structure gets at least one weight proposal before it's judged.
+- Scores must stay comparable from one cycle to the next: don't change the task data or a network setting such as `alpha` mid-run.
+- Saving right after `evolve()` loses nothing. Saving mid-cycle may drop the accepted weights of the last cycle.
 
 The *score/fitness* function is the representation of 'how well an _individual_ performs' in a population for the defined problem. A high value means a high fit.
 
@@ -99,14 +88,8 @@ You can visualize the structure and the parameters of the ANNs by calling the `r
 let population_size: usize = 8;
 let input_size: usize = 8;
 let output_size: usize = 9;
-let mutation_probability: f32 = 0.05;
 
-let mut population: Population<f32> = Population::new(
-    population_size,
-    input_size,
-    output_size,
-    mutation_probability,
-);
+let mut population: Population<f32> = Population::new(population_size, input_size, output_size);
 
 let viz_dir = "tmp/basic/";
 let print_jumper = false; // Keep it false for a better visual experience

@@ -6,10 +6,10 @@
 
 use crate::activation::TransferFunctionTrait;
 use crate::cge::node::Allele::*;
-use crate::cge::node::{Node, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
+use crate::cge::node::{Node, Source, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
 use crate::utils::create_parent_directory;
-use fnv::FnvHashMap;
-use rand::{seq::SliceRandom, thread_rng, Rng};
+use fnv::{FnvHashMap, FnvHashSet};
+use rand::{thread_rng, Rng};
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
@@ -276,41 +276,35 @@ impl Network<f32> {
         depth: u16,
         input_map: &[f32],
     ) -> Vec<Node<f32>> {
-        let mut subgenome: Vec<Node<f32>> = Vec::with_capacity(1 + input_map.len());
-        let gin: usize = new_neuron_gin;
+        let mut rng = thread_rng();
 
-        let mut input_node_vec: Vec<Node<f32>> = Network::gen_input_node_vector(gin + 1, input_map);
-        input_node_vec.shuffle(&mut thread_rng());
-
-        // New hidden neurons are only connected to a subset of inputs, approximately 50%,
-        // which makes the search for new structures "more stochastic".
-        let input_len_to_pick: usize = input_node_vec.len() / 2_usize;
-        // Or we can randomly pick inputs from the range of input available.
-        // let input_len_to_pick: usize = thread_rng().gen_range(1_usize, input_node_vec.len() + 1);
-
-        assert!(input_len_to_pick <= input_node_vec.len());
-        input_node_vec = input_node_vec[..input_len_to_pick].to_vec();
-
-        // We compute the number of Input Node this sub-network will have.
-        let input_size: usize = input_node_vec.len();
-        // And compute the iota value of the Neuron.
-        let iota: i32 = 1 - input_size as i32;
-
-        // The initial weight of the first node of a newly added sub-network is set to zero
-        // so as not to disturb the performance or behavior of the neural network.
-        let neuron: Node<f32> = Node::new(Neuron { id: neuron_id }, gin, 0.0, iota, depth + 1);
-        subgenome.push(neuron);
-
-        // Update each Input Node's GIN with their proper values.
-        for i in 0..input_node_vec.len() {
-            input_node_vec[i].gin = gin + 1 + i;
+        // New hidden neurons connect to about 50% of the inputs, chosen at random, which makes
+        // the search for new structures "more stochastic" (EANT2 2009).
+        let mut labels: Vec<usize> = (0..input_map.len()).filter(|_| rng.gen_bool(0.5)).collect();
+        if labels.is_empty() && !input_map.is_empty() {
+            labels.push(rng.gen_range(0, input_map.len()));
         }
 
-        // Append all the inputs of our newly created Neuron.
-        subgenome.append(&mut input_node_vec);
-
-        // Shrink the sub-network to fit its actual size in memory.
-        subgenome.shrink_to_fit();
+        let mut subgenome: Vec<Node<f32>> = Vec::with_capacity(1 + labels.len());
+        // The weight of a new neuron is zero, so as not to disturb the network.
+        subgenome.push(Node::new(
+            Neuron { id: neuron_id },
+            new_neuron_gin,
+            0.0,
+            1 - labels.len() as i32,
+            depth + 1,
+        ));
+        for (k, &label) in labels.iter().enumerate() {
+            let mut input = Node::new(
+                Input { label },
+                new_neuron_gin + 1 + k,
+                Node::random_weight(),
+                IOTA_INPUT_VALUE,
+                INPUT_NODE_DEPTH_VALUE,
+            );
+            input.value = input_map[label];
+            subgenome.push(input);
+        }
         subgenome
     }
 
@@ -334,84 +328,6 @@ impl Network<f32> {
             input_node_vector.push(input_node);
         }
         input_node_vector
-    }
-
-
-    /// Find the potential Neuron Node with the right depth.
-    /// Dsource > Djf and Dtarget =< Djf.
-    fn get_potential_neuron_indices_for_jf_node(
-        &self,
-        source_id: usize,
-        depth_source: u16,
-    ) -> Vec<usize> {
-        let mut indices_v: Vec<usize> = Vec::with_capacity(self.neuron_map.len());
-
-        for i in 0..self.genome.len() {
-            let node: &Node<f32> = &self.genome[i];
-            if let Neuron { id } = node.allele {
-                if node.depth > depth_source && id != source_id {
-                    indices_v.push(id);
-                }
-            }
-        }
-        indices_v.shrink_to_fit();
-        indices_v
-    }
-
-
-    /// Compute the proper jumper connection Node from a set of rules to not break everything.
-    pub fn gen_random_jumper_connection(
-        &self,
-        source_id: usize,
-        gin: usize,
-        depth_source: u16,
-    ) -> Option<Node<f32>> {
-        let mut is_forward: bool;
-        let mut potential_target_neuron_indices: Vec<usize>;
-
-        match thread_rng().gen_range(0_usize, 2_usize) {
-            0 => {
-                is_forward = true;
-                potential_target_neuron_indices =
-                    self.get_potential_neuron_indices_for_jf_node(source_id, depth_source);
-            }
-            _ => {
-                is_forward = false;
-                potential_target_neuron_indices =
-                    self.neuron_indices_map.keys().map(|x| *x).collect();
-            }
-        };
-
-        // If there is no possibility to form a new forward connection in the current genome, we
-        // fall back to a recurrent connection, which should be in the most cases possible.
-        if is_forward && potential_target_neuron_indices.is_empty() {
-            is_forward = false;
-            potential_target_neuron_indices = self.neuron_indices_map.keys().map(|x| *x).collect();
-        }
-
-        // Still, we check if there is some possible solution.
-        if !potential_target_neuron_indices.is_empty() {
-            let source_id: usize = *potential_target_neuron_indices
-                .choose(&mut thread_rng())
-                .expect("Fail to draw a jumper connection id to link to an existing Neuron.");
-            let jumper = if is_forward {
-                JumpForward { source_id }
-            } else {
-                JumpRecurrent { source_id }
-            };
-            let jumper: Node<f32> = Node::new(
-                jumper,
-                gin + 1,
-                // Set weight to zero in order to not disturb the performance or behavior of the neural network
-                0.0,
-                IOTA_INPUT_VALUE,
-                depth_source + 1,
-            );
-
-            Some(jumper)
-        } else {
-            None
-        }
     }
 
 
@@ -452,30 +368,6 @@ impl Network<f32> {
     }
 
 
-    /// Build a FnvHashMap of reference to Neuron Node. FnvHashMap <gin, &Node>.
-    fn build_gin_neuron_map(genome: &[Node<f32>]) -> FnvHashMap<usize, &Node<f32>> {
-        let mut neurons_gin_indices_btmap: FnvHashMap<usize, &Node<f32>> = FnvHashMap::default();
-
-        for node in genome {
-            if let Neuron { .. } = node.allele {
-                neurons_gin_indices_btmap.insert(node.gin, node);
-            }
-        }
-        neurons_gin_indices_btmap
-    }
-
-
-    /// Helper function to return the sorted Neuron's gin values of a Network.
-    fn get_neuron_gin_vector(genome: &[Node<f32>]) -> Vec<usize> {
-        let mut v: Vec<usize> = Network::compute_neurons_gin_indices_map(genome)
-            .iter()
-            .map(|(gin, _)| *gin)
-            .collect();
-        v.sort_unstable();
-        v
-    }
-
-
     /// Update a Network.
     pub fn update(&mut self) {
         self.update_network_attributes();
@@ -485,22 +377,14 @@ impl Network<f32> {
     /// Update the attributes of the network.
     pub fn update_network_attributes(&mut self) {
         self.neuron_indices_map = Network::compute_neuron_indices(&self.genome);
+    }
 
-        let neuron_id_max: usize = *self
-            .genome
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { id } = n.allele {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<usize>>()
-            .iter()
-            .max()
-            .unwrap();
-        self.neuron_map = vec![0.0_f32; neuron_id_max + 1];
+
+    /// Clears the recurrent state: every Neuron's previous output goes back to 0.
+    pub(crate) fn reset_state(&mut self) {
+        for node in self.genome.iter_mut().filter(|n| n.is_neuron()) {
+            node.value = 0.0;
+        }
     }
 
 
@@ -624,6 +508,7 @@ impl Network<f32> {
                     // store it as an input to the rest ro the genome
                     neuron_input_stack.push(neuron_value * node.w);
                 }
+                Bias => neuron_input_stack.push(node.w),
                 NaN => {}
             }
         }
@@ -635,48 +520,6 @@ impl Network<f32> {
             }
         }
         Some(neuron_input_stack)
-    }
-
-
-    /// Returns if a Network is considered valid.
-    pub fn is_valid(&mut self) -> bool {
-        let inputs: Vec<f32> = vec![1.0; self.input_map.len()];
-
-        self.update();
-
-        let iota_sum: i32 = self
-            .genome
-            .iter()
-            .map(|n| n.iota)
-            .collect::<Vec<i32>>()
-            .iter()
-            .sum();
-        if self.output_size as i32 != iota_sum {
-            println!(
-                "\n>> iota_sum {} != {} self.output_size",
-                iota_sum, self.output_size
-            );
-            println!("Test subject :");
-            Network::pretty_print(&self.genome);
-            // panic!("iota_sum {} != {} self.output_size", iota_sum, self.output_size);
-            return false;
-        }
-
-        self.update_input(&inputs);
-        let output: Vec<f32> = self.evaluate().unwrap_or_default();
-        // let output: Vec<f32> = self.evaluate().unwrap_or(return false);
-        // let output: Vec<f32> = self.evaluate().unwrap();
-
-        if output.len() != self.output_size {
-            println!(
-                "output.len() {} != {} self.output_size",
-                output.len(),
-                self.output_size
-            );
-            return false;
-        }
-
-        true
     }
 
 
@@ -723,79 +566,25 @@ impl Network<f32> {
     }
 
 
-    /// Build a vector of GIN value from a slice.
-    pub fn build_ref_input_subnetwork<'a>(genome: &[&'a Node<f32>]) -> Vec<&'a Node<f32>> {
-        let genome_len: usize = genome.len();
-        let mut inputs: Vec<&Node<f32>> = Vec::with_capacity(genome_len);
-
-        let mut iota: i32 = genome[0].iota;
-        let mut i: usize = 1;
-
-
-        while iota != 1 && i < genome_len {
-            let node: &Node<f32> = genome[i];
-
-            match node.allele {
-                Neuron { .. } => {
-                    let mut iota_tmp = node.iota;
-                    inputs.push(node);
-
-                    i += 1;
-
-                    while iota_tmp != 1 && i < genome_len {
-                        let node: &Node<f32> = genome[i];
-                        iota_tmp += node.iota;
-                        i += 1;
-                    }
-                    iota += 1;
-                }
-                _ => {
-                    i += 1;
-                    iota += node.iota;
-                    inputs.push(node);
-                }
-            }
+    /// The spec's "fitter parent": a scored fitness beats NaN, a higher one beats a lower one,
+    /// and the first argument wins a tie or two NaNs.
+    pub(crate) fn first_is_fitter(fitness_1: f32, fitness_2: f32) -> bool {
+        if fitness_1.is_nan() {
+            fitness_2.is_nan()
+        } else {
+            fitness_2.is_nan() || fitness_1 >= fitness_2
         }
-
-        inputs.dedup_by(|a, b| a.gin.eq(&b.gin));
-        inputs
     }
 
 
-    /// Find removable GIN from a Neuron.
-    pub fn find_removable_gin_list(genome: &[Node<f32>]) -> Vec<usize> {
-        let genome_len: usize = genome.len();
-        let mut removable_gin: Vec<usize> = Vec::with_capacity(genome_len);
-
-        let mut iota: i32 = genome[0].iota;
-        let mut i: usize = 1;
-
-
-        while i < genome_len && iota != 1 {
-            let node: Node<f32> = genome[i].clone();
-
-            match node.allele {
-                Neuron { .. } => {
-                    // let mut gin_list: Vec<usize> = Network::find_removable_gin_list(&genome[i..]);
-                    // removable_gin.append(&mut gin_list);
-                    break;
-                }
-                Input { .. } | JumpForward { .. } | JumpRecurrent { .. } => {
-                    removable_gin.push(node.gin);
-                    iota += 1;
-                }
-                _ => {
-                    break;
-                }
-            }
-            i += 1;
-        }
-
-        removable_gin
-    }
-
-
-    /// Third and last refactoring of the crossover operator !
+    /// The child of two networks: the union of their structures, aligned by gin. On a shared
+    /// gin or a shared source key, the fitter parent's gene wins. The child has a clean recurrent
+    /// state.
+    ///
+    /// # Panics
+    ///
+    /// If a parent's genome doesn't parse, or if the parents' outputs differ: both parents must
+    /// come from one innovation history (the same population's constructors and operators).
     pub fn crossover(
         network_1: &Network<f32>,
         network_2: &Network<f32>,
@@ -808,88 +597,103 @@ impl Network<f32> {
         // the merge of the common original sub-networks (and remove duplicate during the process).
         // 3° Update Neuron's iotas using the sub-networks of inputs from (1).
 
-        let mut offspring = network_1.clone();
+        // From here on, `network_1` is the fitter parent.
+        let (network_1, network_2) = if Network::first_is_fitter(fitness_1, fitness_2) {
+            (network_1, network_2)
+        } else {
+            (network_2, network_1)
+        };
 
-        // Let's create sub-networks of each Neuron in each Network.
-        let (n1_order, n1_isn_btm) = Network::build_subnetworks_lookup_table(network_1);
-        let (n2_order, n2_isn_btm) = Network::build_subnetworks_lookup_table(network_2);
+        // Let's create sub-networks of each Neuron in each Network in one O(L) pass.
+        let (n1_order, n1_output_gin_vector, n1_isn_btm) =
+            Network::parse_subnetworks(network_1, "crossover: fitter parent genome does not parse");
+        let (n2_order, n2_output_gin_vector, n2_isn_btm) =
+            Network::parse_subnetworks(network_2, "crossover: second parent genome does not parse");
 
-        // At this point we are going to recombine each sub-network and store them into a loopup
+        // At this point we are going to recombine each sub-network and store them into a lookup
         // table (HashMap).
         let isn_merged_btm =
             Network::merge_and_update_subnetworks(&n1_order, &n2_order, &n1_isn_btm, &n2_isn_btm);
 
-
-        // Now we need to recombine all those sub-networks into one linear genome.
-        // To do so, we will start from the output Nodes and unravel their inputs.
-
-        // So first we need to get the GIN of the output Nodes (and because every individual of
-        // a population started from the same structure, this array of value should be the same for
-        // our two networks.
-        // Also, we need those array to have the info about the order of the Neurons in the initial genomes.
-        let n1_output_gin_vector: Vec<usize> =
-            Network::get_neuron_gin_vector(&network_1.genome)[..network_1.output_size].to_vec();
-        let n2_output_gin_vector: Vec<usize> =
-            Network::get_neuron_gin_vector(&network_2.genome)[..network_2.output_size].to_vec();
-        // So we check if our previous assomption is correct. You know, just in case ^^'
+        // Both parents must share the same output Nodes in the same order.
         assert_eq!(
             n1_output_gin_vector, n2_output_gin_vector,
             "Inconsistency between Network output Nodes."
         );
 
-        let n1_gin_neuron_map: FnvHashMap<usize, &Node<f32>> =
-            Network::build_gin_neuron_map(&network_1.genome);
-        let n2_gin_neuron_map: FnvHashMap<usize, &Node<f32>> =
-            Network::build_gin_neuron_map(&network_2.genome);
-
-        let mut gin_neuron_map: FnvHashMap<usize, &Node<f32>> = FnvHashMap::default();
-        for (k, v) in n1_gin_neuron_map.iter().chain(n2_gin_neuron_map.iter()) {
-            gin_neuron_map.insert(*k, v);
+        let mut gin_neuron_map: FnvHashMap<usize, &Node<f32>> =
+            FnvHashMap::with_capacity_and_hasher(n1_order.len() + n2_order.len(), Default::default());
+        for node in network_2.genome.iter().chain(network_1.genome.iter()) {
+            if let Neuron { .. } = node.allele {
+                gin_neuron_map.insert(node.gin, node);
+            }
         }
 
-
         // At last we can recombine them.
-        offspring.genome =
+        let genome =
             Network::recombine_subnetworks(&n1_output_gin_vector, &gin_neuron_map, &isn_merged_btm);
 
-        // Finally, we need to update each Node's weight in order to priorotize the fitest ones.
-        offspring.update_weights(&network_1.genome, &network_2.genome, fitness_1, fitness_2);
+        let mut offspring = Network {
+            genome,
+            input_map: network_1.input_map.clone(),
+            neuron_map: network_1.neuron_map.clone(),
+            neuron_indices_map: FnvHashMap::default(),
+            output_size: network_1.output_size,
+            alpha: network_1.alpha,
+        };
+
+        // Finally, we need to update each Node's weight in order to prioritize the fittest ones.
+        offspring.update_weights(&network_1.genome, &network_2.genome);
+        // A new network has no previous outputs, whatever state its parents were in.
+        offspring.reset_state();
 
         offspring.update();
         offspring
     }
 
 
+    /// Parses `network` once in O(L) and returns `(neuron_order, output_gins, inputs_by_neuron_gin)`.
+    fn parse_subnetworks<'a>(
+        network: &'a Network<f32>,
+        expect_msg: &str,
+    ) -> (Vec<usize>, Vec<usize>, FnvHashMap<usize, Vec<&'a Node<f32>>>) {
+        let parsed = network.parse().expect(expect_msg);
+        let mut neuron_order: Vec<usize> = Vec::with_capacity(parsed.len());
+        let mut output_gins: Vec<usize> = Vec::with_capacity(network.output_size);
+        let mut inputs_subnetwork_btm: FnvHashMap<usize, Vec<&'a Node<f32>>> =
+            FnvHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
+
+        for neuron in &parsed {
+            let gin = network.genome[neuron.index].gin;
+            neuron_order.push(gin);
+            if neuron.parent.is_none() {
+                output_gins.push(gin);
+            }
+            let mut inputs: Vec<&'a Node<f32>> = neuron
+                .inputs
+                .iter()
+                .map(|&(pos, _)| &network.genome[pos])
+                .collect();
+            inputs.dedup_by(|a, b| a.gin == b.gin);
+            inputs_subnetwork_btm.insert(gin, inputs);
+        }
+
+        (neuron_order, output_gins, inputs_subnetwork_btm)
+    }
+
+
     /// Build a sub-network of inputs in a lookup table (HashMap) and store the order in a Vector.
+    ///
+    /// # Panics
+    ///
+    /// If the genome doesn't parse.
     pub fn build_subnetworks_lookup_table(
         network: &Network<f32>,
     ) -> (Vec<usize>, FnvHashMap<usize, Vec<&Node<f32>>>) {
-        let neuron_order: Vec<usize> = network
-            .genome
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { .. } = n.allele {
-                    Some(n.gin)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let genome_len: usize = network.genome.len();
-        let mut inputs_subnetwork_btm: FnvHashMap<usize, Vec<&Node<f32>>> = FnvHashMap::default();
-
-        for i in 0..genome_len {
-            let node = &network.genome[i];
-
-            if let Neuron { .. } = node.allele {
-                let slice: Vec<&Node<f32>> = network.genome[i..].iter().collect();
-                let subnetwork = Network::build_ref_input_subnetwork(&slice);
-
-                inputs_subnetwork_btm.insert(node.gin, subnetwork);
-            }
-        }
-
+        let (neuron_order, _, inputs_subnetwork_btm) = Network::parse_subnetworks(
+            network,
+            "build_subnetworks_lookup_table: network genome does not parse",
+        );
         (neuron_order, inputs_subnetwork_btm)
     }
 
@@ -913,66 +717,19 @@ impl Network<f32> {
         n1_subnet_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
         n2_subnet_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
     ) -> FnvHashMap<usize, Vec<&'a Node<f32>>> {
-        let mut btm_merged: FnvHashMap<usize, Vec<&Node<f32>>> = FnvHashMap::default();
+        let mut btm_merged: FnvHashMap<usize, Vec<&'a Node<f32>>> =
+            FnvHashMap::with_capacity_and_hasher(n1_order.len() + n2_order.len(), Default::default());
 
-        let mut common_neuron_gin: Vec<usize> = Vec::with_capacity(n1_order.len() + n2_order.len());
-        common_neuron_gin.append(&mut n1_order.to_vec());
-        common_neuron_gin.append(&mut n2_order.to_vec());
-        common_neuron_gin.sort_unstable();
-        common_neuron_gin.dedup();
-        // println!("\n>> common_neuron_gin = {:?}\n", common_neuron_gin);
-
-        // First we concentrate on the leaves of the trees.
-        {
-            for (gin, inputs) in n1_subnet_btm {
-                if !common_neuron_gin.contains(gin) {
-                    btm_merged.insert(*gin, inputs.clone());
-                }
-            }
-            for (gin, inputs) in n2_subnet_btm {
-                if !common_neuron_gin.contains(gin) {
-                    btm_merged.insert(*gin, inputs.clone());
-                }
-            }
+        for &node_gin in n1_order {
+            let sub_net_1 = n1_subnet_btm.get(&node_gin).map_or(&[][..], Vec::as_slice);
+            let sub_net_2 = n2_subnet_btm.get(&node_gin).map_or(&[][..], Vec::as_slice);
+            btm_merged.insert(node_gin, Network::merge_input_subnetworks(sub_net_1, sub_net_2));
         }
 
-
-        // Next we focus on each vertex.
-        {
-            // Let's iterate on the first network.
-            for i in 0..n1_order.len() {
-                let node_gin: usize = n1_order[n1_order.len() - 1 - i];
-
-                if common_neuron_gin.contains(&node_gin) {
-                    let _default: Vec<&Node<f32>> = vec![];
-                    let sub_net_1 = n1_subnet_btm.get(&node_gin).unwrap_or(&_default);
-
-                    let _default: Vec<&Node<f32>> = vec![];
-                    let sub_net_2 = n2_subnet_btm.get(&node_gin).unwrap_or(&_default);
-
-                    let merged_sub_net = Network::merge_input_subnetworks(sub_net_1, sub_net_2);
-
-                    btm_merged.insert(node_gin, merged_sub_net);
-                }
-            }
-
-            // And then on the second one.
-            for i in 0..n2_order.len() {
-                let node_gin: usize = n2_order[n2_order.len() - 1 - i];
-
-                // We want to grab the left over Neurons and avoid to iterate on the ones we
-                // already process during the last loop.
-                if common_neuron_gin.contains(&node_gin) && !btm_merged.contains_key(&node_gin) {
-                    let _default: Vec<&Node<f32>> = vec![];
-                    let sub_net_1 = n1_subnet_btm.get(&node_gin).unwrap_or(&_default);
-
-                    let _default: Vec<&Node<f32>> = vec![];
-                    let sub_net_2 = n2_subnet_btm.get(&node_gin).unwrap_or(&_default);
-
-                    let merged_sub_net = Network::merge_input_subnetworks(sub_net_1, sub_net_2);
-
-                    btm_merged.insert(node_gin, merged_sub_net);
-                }
+        for &node_gin in n2_order {
+            if !btm_merged.contains_key(&node_gin) {
+                let sub_net_2 = n2_subnet_btm.get(&node_gin).map_or(&[][..], Vec::as_slice);
+                btm_merged.insert(node_gin, Network::merge_input_subnetworks(&[], sub_net_2));
             }
         }
 
@@ -980,24 +737,31 @@ impl Network<f32> {
     }
 
 
+    /// Merges one Neuron's direct inputs from both parents; `sub_net_1` is the fitter parent's.
+    /// Two inputs with the same gin or the same source are one edge: the fitter parent's is kept.
     fn merge_input_subnetworks<'a>(
         sub_net_1: &[&'a Node<f32>],
         sub_net_2: &[&'a Node<f32>],
     ) -> Vec<&'a Node<f32>> {
         // Fist we need to separate the inputs and neurons Node of each sub-network.
-        // So we gather all the I, JF and JR on one side and all the N in the other side.
+        // So we gather all the I, JF, JR and B on one side and all the N in the other side.
         let (sub_net_of_input_1, sub_net_of_neuron_1) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_1);
-        let (mut sub_net_of_input_2, mut sub_net_of_neuron_2) =
+        let (sub_net_of_input_2, mut sub_net_of_neuron_2) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_2);
 
-        // And we merge those two sub-networks of input Node into one.
+        let mut gins: FnvHashSet<usize> = sub_net_of_input_1.iter().map(|n| n.gin).collect();
+        let mut sources: FnvHashSet<Option<Source>> =
+            sub_net_of_input_1.iter().map(|n| n.allele.source()).collect();
         let mut sub_net_of_input_merged: Vec<&Node<f32>> = sub_net_of_input_1;
-        sub_net_of_input_merged.append(&mut sub_net_of_input_2);
-
-        // And then we remove the duplicates.
+        for node in sub_net_of_input_2 {
+            if !gins.contains(&node.gin) && !sources.contains(&node.allele.source()) {
+                gins.insert(node.gin);
+                sources.insert(node.allele.source());
+                sub_net_of_input_merged.push(node);
+            }
+        }
         sub_net_of_input_merged.sort_by(|a, b| a.gin.cmp(&b.gin));
-        sub_net_of_input_merged.dedup_by(|a, b| a.gin.eq(&b.gin));
 
         // Next we need to focus on the Neuron Nodes.
         let mut sub_net_of_neuron_merged: Vec<&Node<f32>> = sub_net_of_neuron_1;
@@ -1053,122 +817,57 @@ impl Network<f32> {
         merged_sub_net_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
     ) -> Vec<Node<f32>> {
         let mut recombined_genome: Vec<Node<f32>> = Vec::new();
+        Network::recombine_subnetworks_into(
+            output_node_gin_vector,
+            gin_neuron_map,
+            merged_sub_net_btm,
+            &mut recombined_genome,
+        );
+        recombined_genome
+    }
 
-        for gin in output_node_gin_vector {
-            // println!("Looking for gin {}", gin);
-            let _output_neuron_ref: &Node<f32> = gin_neuron_map.get(gin).unwrap();
-            let mut output_neuron: Node<f32> = _output_neuron_ref.clone();
 
-            let _neurons_input_ref: Vec<&Node<f32>> = merged_sub_net_btm.get(gin).unwrap().to_vec();
-            let neurons_inputs: Vec<Node<f32>> =
-                _neurons_input_ref.iter().map(|n| (*n).clone()).collect();
+    fn recombine_subnetworks_into<'a>(
+        neuron_gins: &[usize],
+        gin_neuron_map: &FnvHashMap<usize, &'a Node<f32>>,
+        merged_sub_net_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
+        out: &mut Vec<Node<f32>>,
+    ) {
+        for gin in neuron_gins {
+            let mut neuron: Node<f32> = (*gin_neuron_map.get(gin).unwrap()).clone();
+            let neurons_inputs = merged_sub_net_btm.get(gin).unwrap();
 
-            // We update the iota of each output Neuron while passing by...
-            output_neuron.iota = 1 - neurons_inputs.len() as i32;
-            recombined_genome.push(output_neuron);
+            neuron.iota = 1 - neurons_inputs.len() as i32;
+            out.push(neuron);
 
-            for input_node in neurons_inputs {
-                // println!("\tInput_node {}", input_node.gin);
+            for &input_node in neurons_inputs {
                 if let Neuron { .. } = input_node.allele {
-                    let input_neuron_node = input_node.clone();
-
-                    let mut recombined_sub_genome = Network::recombine_subnetworks(
-                        &[input_neuron_node.gin],
+                    Network::recombine_subnetworks_into(
+                        &[input_node.gin],
                         gin_neuron_map,
                         merged_sub_net_btm,
+                        out,
                     );
-
-                    // input_neuron_node.iota = 1 - recombined_sub_genome.len() as i32;
-                    // recombined_genome.push(input_neuron_node);
-                    recombined_genome.append(&mut recombined_sub_genome);
                 } else {
-                    recombined_genome.push(input_node);
+                    out.push(input_node.clone());
                 }
             }
         }
-
-        recombined_genome
     }
 
 
-    /// Recombine the sub-networks into a linear genome.
-    fn _recombine_subnetworks_recursive<'a>(
-        output_node_gin_vector: &[usize],
-        gin_neuron_map: &FnvHashMap<usize, &'a Node<f32>>,
-        merged_sub_net_hm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
-    ) -> Vec<Node<f32>> {
-        let mut recombined_genome: Vec<Node<f32>> = Vec::new();
-
-        for gin in output_node_gin_vector {
-            // println!("Looking for gin {}", gin);
-            let _output_neuron_ref: &Node<f32> = gin_neuron_map.get(gin).unwrap();
-            let mut output_neuron: Node<f32> = _output_neuron_ref.clone();
-
-            let _neurons_input_ref: Vec<&Node<f32>> = merged_sub_net_hm.get(gin).unwrap().to_vec();
-            let neurons_inputs: Vec<Node<f32>> =
-                _neurons_input_ref.iter().map(|n| (*n).clone()).collect();
-
-            // We update the iota of each output Neuron while passing by...
-            output_neuron.iota = 1 - neurons_inputs.len() as i32;
-            recombined_genome.push(output_neuron);
-
-            for input_node in neurons_inputs {
-                // println!("\tInput_node {}", input_node.gin);
-                if let Neuron { .. } = input_node.allele {
-                    let input_neuron_node = input_node.clone();
-
-                    let mut recombined_sub_genome = Network::_recombine_subnetworks_recursive(
-                        &[input_neuron_node.gin],
-                        gin_neuron_map,
-                        merged_sub_net_hm,
-                    );
-
-                    recombined_genome.append(&mut recombined_sub_genome);
-                } else {
-                    recombined_genome.push(input_node);
-                }
-            }
-        }
-
-        recombined_genome
-    }
-
-
-    /// Update the weights of each Node of the linear genome by choosing the fitest ones from their
-    /// parents.
-    fn update_weights(
-        &mut self,
-        genome_1: &[Node<f32>],
-        genome_2: &[Node<f32>],
-        fitness_1: f32,
-        fitness_2: f32,
-    ) {
-        let mut n1_gin_node_lookup_table: FnvHashMap<usize, &Node<f32>> = FnvHashMap::default();
-        let mut n2_gin_node_lookup_table: FnvHashMap<usize, &Node<f32>> = FnvHashMap::default();
-
-        // Build up some lookup table to find each Nodes.
-        for n in genome_1 {
-            n1_gin_node_lookup_table.insert(n.gin, n);
-        }
-        for n in genome_2 {
-            n2_gin_node_lookup_table.insert(n.gin, n);
-        }
-
-        for mut node in &mut self.genome {
-            let w1: f32 = match n1_gin_node_lookup_table.get(&node.gin) {
-                Some(n) => n.w,
-                None => n2_gin_node_lookup_table.get(&node.gin).unwrap().w,
-            };
-            let w2: f32 = match n2_gin_node_lookup_table.get(&node.gin) {
-                Some(n) => n.w,
-                None => n1_gin_node_lookup_table.get(&node.gin).unwrap().w,
-            };
-
-            if fitness_1 >= fitness_2 {
-                node.w = w1;
-            } else {
-                node.w = w2;
-            }
+    /// Takes every gene's weight and step size from the fitter parent (`genome_1`) when it has
+    /// that gin, otherwise from the other one.
+    fn update_weights(&mut self, genome_1: &[Node<f32>], genome_2: &[Node<f32>]) {
+        let fitter: FnvHashMap<usize, &Node<f32>> = genome_1.iter().map(|n| (n.gin, n)).collect();
+        let other: FnvHashMap<usize, &Node<f32>> = genome_2.iter().map(|n| (n.gin, n)).collect();
+        for node in &mut self.genome {
+            let parent = fitter
+                .get(&node.gin)
+                .or_else(|| other.get(&node.gin))
+                .expect("every gene of a child comes from a parent");
+            node.w = parent.w;
+            node.sigma = parent.sigma;
         }
     }
 
@@ -1362,6 +1061,14 @@ impl Network<f32> {
                             stack.push("[label=\"\"]".to_string());
                         }
                     }
+                    Bias => {
+                        stack.push("B".to_string());
+                        if print_weight {
+                            stack.push(format!("[label=\"{w:.3}\"]", w = node.w));
+                        } else {
+                            stack.push("[label=\"\"]".to_string());
+                        }
+                    }
                     NaN => {
                         // Do nothing because the is Not a Node.
                     }
@@ -1412,6 +1119,7 @@ impl Network<f32> {
                     JumpForward { source_id } => print!("{:^9}|", format!(" JF{:<3}", source_id)),
                     JumpRecurrent { source_id } => print!("{:^9}|", format!(" JR{:<3}", source_id)),
                     NaN => print!("{:^9}|", format!(" X{:<3}", 'x')),
+                    Bias => print!("{:^9}|", " B"),
                 }
             }
             println!();
@@ -1488,6 +1196,7 @@ impl Network<f32> {
                     JumpForward { source_id } => print!("{:^9}|", format!(" JF{:<3}", source_id)),
                     JumpRecurrent { source_id } => print!("{:^9}|", format!(" JR{:<3}", source_id)),
                     NaN => print!("{:^9}|", format!(" X{:<3}", 'x')),
+                    Bias => print!("{:^9}|", " B"),
                 }
             }
             println!();

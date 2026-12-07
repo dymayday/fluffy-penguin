@@ -2,8 +2,6 @@
 
 use crate::activation::TransferFunctionTrait;
 use rand::{thread_rng, Rng};
-// use serde_derive::Serialize;
-use crate::genetic_algorithm::individual::LEARNING_RATE_THRESHOLD;
 
 
 /// This value is used to check the completeness of the linear genome and sub-linear genomes
@@ -11,6 +9,8 @@ use crate::genetic_algorithm::individual::LEARNING_RATE_THRESHOLD;
 pub const IOTA_INPUT_VALUE: i32 = 1;
 /// Default value of an Input Node.
 pub const INPUT_NODE_DEPTH_VALUE: u16 = 999;
+/// Step size of a new gene: large enough for new zero-weight genes to move (EANT2 2008, §4.2).
+pub const NEW_GENE_SIGMA: f32 = 0.1;
 
 
 /// This enum describes the forms that can be taken by a gene.
@@ -43,6 +43,36 @@ pub enum Allele {
     // Not a Node special kind of Allele, used during crossover operation to align the common parts
     // of two genomes.
     NaN,
+    // A constant input of 1 to its Neuron, so it contributes its weight. Appended last to keep
+    // the bincode variant indices of older files.
+    Bias,
+}
+
+
+/// What a direct input of a Neuron reads from. Two inputs of one Neuron with the same source are
+/// the same edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Source {
+    Input(usize),
+    Forward(usize),
+    Recurrent(usize),
+    Bias,
+    Neuron(usize),
+}
+
+
+impl Allele {
+    /// The source key of this gene; `None` for `NaN`.
+    pub(crate) fn source(&self) -> Option<Source> {
+        match *self {
+            Allele::Input { label } => Some(Source::Input(label)),
+            Allele::JumpForward { source_id } => Some(Source::Forward(source_id)),
+            Allele::JumpRecurrent { source_id } => Some(Source::Recurrent(source_id)),
+            Allele::Bias => Some(Source::Bias),
+            Allele::Neuron { id } => Some(Source::Neuron(id)),
+            Allele::NaN => None,
+        }
+    }
 }
 
 
@@ -82,7 +112,7 @@ impl Node<f32> {
             allele,
             gin,
             w,
-            sigma: LEARNING_RATE_THRESHOLD as f32,
+            sigma: NEW_GENE_SIGMA,
             iota,
             value: 0_f32,
             depth,
@@ -128,6 +158,7 @@ impl fmt::Display for Node<f32> {
             Allele::JumpForward { source_id } => format!("JF{:<3}", source_id),
             Allele::JumpRecurrent { source_id } => format!("JR{:<3}", source_id),
             Allele::NaN => format!("X{:<3}", 'x'),
+            Allele::Bias => "B".to_string(),
         };
         write!(f, "{:^3}", &msg)
     }
