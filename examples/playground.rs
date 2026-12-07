@@ -136,7 +136,8 @@ fn _test_specimen_mutation(
     // Example ANN has 2 inputs and 1 output.
     let nbi: usize = 2;
     let mut specimen_origin: Specimen<f32> = Specimen::new_from_example();
-    let mut gin: usize = 11;
+    // Counters start above the example genome's gins (up to 13) and Neuron ids (up to 3).
+    let mut gin: usize = 13;
     let mut nn_id: usize = 4;
 
     // let nbi: usize = 16;
@@ -166,16 +167,12 @@ fn _test_specimen_mutation(
         println!("Output = {:?}\n", specimen_origin.evaluate());
     }
 
-    // Mutation probability.
-    let pm: f32 = 0.5;
     let generation_size: usize = 20;
 
     let mut spec_vec: Vec<Specimen<f32>> = Vec::with_capacity(generation_size);
 
     for i in 0..generation_size {
-        let (gin_tmp, nn_id_tmp) = specimen_mutated
-            .structural_mutation(pm, gin, nn_id)
-            .unwrap();
+        let (gin_tmp, nn_id_tmp) = specimen_mutated.structural_mutation(gin, nn_id);
         gin = gin_tmp;
         nn_id = nn_id_tmp;
 
@@ -379,8 +376,7 @@ fn _test_population_selection(
 
             // println!("Init population:");
             for i in 0..population.species.len() {
-                let mut specimen: &mut Specimen<f32> = &mut population.species[i];
-                specimen.fitness = thread_rng().gen_range(0_i32, 101_i32) as f32;
+                let specimen: &Specimen<f32> = &population.species[i];
 
                 if pretty_print {
                     println!("Specimen {}", i);
@@ -405,6 +401,10 @@ fn _test_population_selection(
                 population.render("tmp/", print_jumper, print_weights);
             } else {
                 population.exploitation();
+            }
+            // Score after mutating: both calls leave the fitness unscored (NaN).
+            for specimen in population.species.iter_mut() {
+                specimen.fitness = thread_rng().gen_range(0_i32, 101_i32) as f32;
             }
             population.evolve();
         }

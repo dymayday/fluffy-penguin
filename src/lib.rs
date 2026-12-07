@@ -88,9 +88,7 @@ mod specimen {
         let mut gin: usize = specimen_origin.ann.genome.len() * 2;
         let mut nn_id: usize = specimen_origin.ann.genome.len();
         for _ in 0..30 {
-            let (gin_tmp, nn_id_tmp) = specimen_mutated
-                .structural_mutation(0.5, gin, nn_id)
-                .unwrap_or((gin, nn_id));
+            let (gin_tmp, nn_id_tmp) = specimen_mutated.structural_mutation(gin, nn_id);
             gin = gin_tmp;
             nn_id = nn_id_tmp;
             specimen_mutated.update_input(&input_vector);

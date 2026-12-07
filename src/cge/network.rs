@@ -9,7 +9,7 @@ use crate::cge::node::Allele::*;
 use crate::cge::node::{Node, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
 use crate::utils::create_parent_directory;
 use fnv::FnvHashMap;
-use rand::{seq::SliceRandom, thread_rng, Rng};
+use rand::{thread_rng, Rng};
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
@@ -331,84 +331,6 @@ impl Network<f32> {
     }
 
 
-    /// Find the potential Neuron Node with the right depth.
-    /// Dsource > Djf and Dtarget =< Djf.
-    fn get_potential_neuron_indices_for_jf_node(
-        &self,
-        source_id: usize,
-        depth_source: u16,
-    ) -> Vec<usize> {
-        let mut indices_v: Vec<usize> = Vec::with_capacity(self.neuron_map.len());
-
-        for i in 0..self.genome.len() {
-            let node: &Node<f32> = &self.genome[i];
-            if let Neuron { id } = node.allele {
-                if node.depth > depth_source && id != source_id {
-                    indices_v.push(id);
-                }
-            }
-        }
-        indices_v.shrink_to_fit();
-        indices_v
-    }
-
-
-    /// Compute the proper jumper connection Node from a set of rules to not break everything.
-    pub fn gen_random_jumper_connection(
-        &self,
-        source_id: usize,
-        gin: usize,
-        depth_source: u16,
-    ) -> Option<Node<f32>> {
-        let mut is_forward: bool;
-        let mut potential_target_neuron_indices: Vec<usize>;
-
-        match thread_rng().gen_range(0_usize, 2_usize) {
-            0 => {
-                is_forward = true;
-                potential_target_neuron_indices =
-                    self.get_potential_neuron_indices_for_jf_node(source_id, depth_source);
-            }
-            _ => {
-                is_forward = false;
-                potential_target_neuron_indices =
-                    self.neuron_indices_map.keys().map(|x| *x).collect();
-            }
-        };
-
-        // If there is no possibility to form a new forward connection in the current genome, we
-        // fall back to a recurrent connection, which should be in the most cases possible.
-        if is_forward && potential_target_neuron_indices.is_empty() {
-            is_forward = false;
-            potential_target_neuron_indices = self.neuron_indices_map.keys().map(|x| *x).collect();
-        }
-
-        // Still, we check if there is some possible solution.
-        if !potential_target_neuron_indices.is_empty() {
-            let source_id: usize = *potential_target_neuron_indices
-                .choose(&mut thread_rng())
-                .expect("Fail to draw a jumper connection id to link to an existing Neuron.");
-            let jumper = if is_forward {
-                JumpForward { source_id }
-            } else {
-                JumpRecurrent { source_id }
-            };
-            let jumper: Node<f32> = Node::new(
-                jumper,
-                gin + 1,
-                // Set weight to zero in order to not disturb the performance or behavior of the neural network
-                0.0,
-                IOTA_INPUT_VALUE,
-                depth_source + 1,
-            );
-
-            Some(jumper)
-        } else {
-            None
-        }
-    }
-
-
     /// Returns the maximum depth of an artificial neural network.
     pub fn get_max_depth(genome: &[Node<f32>]) -> u16 {
         genome
@@ -704,39 +626,6 @@ impl Network<f32> {
 
         inputs.dedup_by(|a, b| a.gin.eq(&b.gin));
         inputs
-    }
-
-
-    /// Find removable GIN from a Neuron.
-    pub fn find_removable_gin_list(genome: &[Node<f32>]) -> Vec<usize> {
-        let genome_len: usize = genome.len();
-        let mut removable_gin: Vec<usize> = Vec::with_capacity(genome_len);
-
-        let mut iota: i32 = genome[0].iota;
-        let mut i: usize = 1;
-
-
-        while i < genome_len && iota != 1 {
-            let node: Node<f32> = genome[i].clone();
-
-            match node.allele {
-                Neuron { .. } => {
-                    // let mut gin_list: Vec<usize> = Network::find_removable_gin_list(&genome[i..]);
-                    // removable_gin.append(&mut gin_list);
-                    break;
-                }
-                Input { .. } | JumpForward { .. } | JumpRecurrent { .. } => {
-                    removable_gin.push(node.gin);
-                    iota += 1;
-                }
-                _ => {
-                    break;
-                }
-            }
-            i += 1;
-        }
-
-        removable_gin
     }
 
 

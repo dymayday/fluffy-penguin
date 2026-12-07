@@ -69,7 +69,7 @@ impl Population<f32> {
             species,
             generation_counter: 0,
             pm: mutation_probability,
-            gin: 11,
+            gin: 13,
             nn_id: 4,
             lambda: population_size,
             s_rank: S_RANK,
@@ -165,9 +165,7 @@ impl Population<f32> {
         let mut nn_id = self.nn_id;
 
         for specimen in &mut self.species {
-            let (gin_tmp, nn_id_tmp) = specimen
-                .structural_mutation(self.pm, gin, nn_id)
-                .unwrap_or((gin, nn_id));
+            let (gin_tmp, nn_id_tmp) = specimen.structural_mutation(gin, nn_id);
             gin = gin_tmp;
             nn_id = nn_id_tmp;
         }

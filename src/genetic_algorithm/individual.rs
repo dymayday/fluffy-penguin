@@ -1,9 +1,9 @@
 use crate::cge::Allele::Neuron;
-use crate::cge::{Allele, Network, Node};
+use crate::cge::{Network, Node};
 use crate::genetic_algorithm::mutation::StructuralMutation;
 use fnv::FnvHashMap;
 use rand::distributions::StandardNormal;
-use rand::{self, thread_rng, Rng};
+use rand::{seq::SliceRandom, thread_rng, Rng};
 use std::process;
 
 pub const LEARNING_RATE_THRESHOLD: f32 = 0.0001;
@@ -18,6 +18,18 @@ pub struct Specimen<T> {
     pub ann: Network<T>,
     /// Symbolizes how well an individual solves a problem.
     pub fitness: T,
+    /// The (1+1) weight tuner's accepted state. Not saved: a loaded Specimen accepts its saved
+    /// weights and fitness at the next settle.
+    #[serde(skip, default = "Option::default")]
+    accepted: Option<Accepted<T>>,
+}
+
+
+/// Every gene's `(w, sigma)`, in genome order, and the fitness they earned.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Accepted<T> {
+    params: Vec<(T, T)>,
+    fitness: T,
 }
 
 impl Specimen<f32> {
@@ -26,7 +38,8 @@ impl Specimen<f32> {
             input_size,
             output_size,
             ann: Network::<f32>::new(input_size, output_size),
-            fitness: 0.0,
+            fitness: f32::NAN,
+            accepted: None,
         }
     }
 
@@ -37,7 +50,8 @@ impl Specimen<f32> {
             input_size: 1_usize,
             output_size: 2_usize,
             ann: Network::<f32>::build_from_example(),
-            fitness: 0.0,
+            fitness: f32::NAN,
+            accepted: None,
         }
     }
 
@@ -48,7 +62,8 @@ impl Specimen<f32> {
             input_size: 1_usize,
             output_size: 2_usize,
             ann: Network::<f32>::_build_parent2_from_example(),
-            fitness: 0.0,
+            fitness: f32::NAN,
+            accepted: None,
         }
     }
 
@@ -124,230 +139,72 @@ impl Specimen<f32> {
                 node.w = w_p;
             }
         }
+        // These weights have not been scored yet.
+        self.fitness = f32::NAN;
     }
 
 
-    /// Exploration of structures is accomplished by structural mutation which is performed at
-    /// larger timescale. It is used to create new species or introduce new structures. From each
-    /// of the existing structures, a new structure is formed and added to the existing ones. The
-    /// weights of the newly acquired structural parts of the new structure are initialized to zero
-    /// so as not to form(get) a new structure whose fitness value is less than its parent.
-    ///
-    /// pm: is the structural mutation probability and is usually set between 5 and 10%.
-    ///
-    /// This method returns the updated GIN (Global Innovation Number) to keep track of all the new
-    /// structures added by a round of structural mutation.
-    pub fn structural_mutation(
-        &mut self,
-        pm: f32,
-        gin: usize,
-        new_neuron_id: usize,
-    ) -> Result<(usize, usize), &str> {
-        // Copy the value of the global innovation number to return its updated value by the number
-        // of innovation that occured during this mutation cycle.
-        let mut updated_gin: usize = gin;
-
-        // Find the unique ID of a potential new Neuron added by the special mutation:
-        // 'sub-network addition'.
-        // let mut new_neuron_id: usize = self.ann.neuron_map.len();
-        let mut new_neuron_id: usize = new_neuron_id;
-
-        let mut mutated_genome: Vec<Node<f32>> = Vec::with_capacity(self.ann.genome.len());
-
-        // let mut mutation_tracker: Vec<String> = Vec::with_capacity(self.ann.genome.len());
-
-        let genome_len: usize = self.ann.genome.len();
-        let mut node_index: usize = 0;
-        while node_index < genome_len {
-            let mut node = self.ann.genome[node_index].clone();
-
-            match node.allele {
-                Allele::Neuron { id } => {
-                    if Specimen::roll_the_mutation_wheel(pm) {
-                        #[allow(unreachable_patterns)]
-                        match rand::random::<StructuralMutation>() {
-                            StructuralMutation::SubNetworkAddition => {
-                                // println!("~~~~~~~~~~~~  StructuralMutation::SubNetworkAddition  ~~~~~~~~~~~~");
-                                // Sub-network addition mutation.
-                                // mutation_tracker.push("SubNetworkAddition".to_string());
-
-                                let mut iota: i32 = node.iota;
-
-                                // let mut node = node.clone();
-                                // N.B.: to add an input connection to the current Neuron
-                                // we need to add -1 to the iota value.
-                                node.iota -= 1;
-                                let depth: u16 = node.depth;
-
-                                // Add the mutated neuron to the mutated genome.
-                                mutated_genome.push(node);
-
-                                // Add a new sub-network to the genome.
-                                let mut subnetwork: Vec<Node<f32>> = Network::gen_random_subnetwork(
-                                    new_neuron_id,
-                                    updated_gin + 1,
-                                    depth,
-                                    &self.ann.input_map,
-                                );
-
-                                updated_gin += subnetwork.len();
-                                // mutated_genome.append(&mut subnetwork);
-
-                                while node_index + 1 < genome_len {
-                                    node_index += 1;
-                                    let node = self.ann.genome[node_index].clone();
-                                    iota += node.iota;
-                                    mutated_genome.push(node);
-
-                                    if iota == 1 {
-                                        break;
-                                    }
-                                }
-
-                                // Add this new sub-network at the end of the the current Neuron
-                                // input sub-network.
-                                // while node_index + 1 < genome_len {
-                                //
-                                //     if self.ann.genome[node_index + 1].allele == Allele::Neuron {
-                                //         break;
-                                //     } else {
-                                //         // Add this Neuron's input back to the network.
-                                //         node_index += 1;
-                                //         let node = self.ann.genome[node_index].clone();
-                                //         mutated_genome.push(node);
-                                //     }
-                                // }
-
-                                mutated_genome.append(&mut subnetwork);
-
-                                new_neuron_id += 1;
-                            }
-
-                            StructuralMutation::JumperAddition => {
-                                // println!("~~~~~~~~~~~~  StructuralMutation::JumperAddition  ~~~~~~~~~~~~");
-                                // Connection addition mutation.
-                                // mutation_tracker.push("JumperAddition".to_string());
-
-                                let source_id: usize = id;
-                                let depth: u16 = node.depth;
-                                match self.ann.gen_random_jumper_connection(
-                                    source_id,
-                                    updated_gin,
-                                    depth,
-                                ) {
-                                    Some(jumper) => {
-                                        // Increase the number of input the current new mutated Neuron has.
-                                        node.iota -= 1;
-                                        // Add the mutated neuron to the mutated genome.
-                                        mutated_genome.push(node);
-
-                                        // Add this new sub-network at the end of the the current Neuron
-                                        // input sub-network.
-                                        // while node_index + 1 < genome_len {
-                                        //     if self.ann.genome[node_index + 1].allele == Allele::Neuron {
-                                        //         break;
-                                        //     } else {
-                                        //         // Add this Neuron's input back to the network.
-                                        //         node_index += 1;
-                                        //         let node = self.ann.genome[node_index].clone();
-                                        //         mutated_genome.push(node);
-                                        //     }
-                                        // }
-
-                                        // Add the mutated a new jumper connection to the genome
-                                        // connecting the current mutated Neuron.
-                                        mutated_genome.push(jumper);
-                                        updated_gin += 1;
-                                    }
-                                    None => {
-                                        // If there is no possibility to add a new jumper
-                                        // connection without breaking everything, we simply push back the current neuron
-                                        // unharmed and unmutated.
-                                        mutated_genome.push(node);
-                                    }
-                                }
-                            }
-
-                            StructuralMutation::ConnectionRemoval => {
-                                // println!("~~~~~~~~~~~~  StructuralMutation::ConnectionRemoval  ~~~~~~~~~~~~");
-                                // Connection removal mutation
-                                // mutation_tracker.push("ConnectionRemoval".to_string());
-
-                                let sub_network_slice = &self.ann.genome[node_index..genome_len];
-
-                                let removable_gin_list: Vec<usize> =
-                                    Network::find_removable_gin_list(sub_network_slice);
-
-                                if removable_gin_list.len() > 1 {
-                                    let removable_gin_index: usize =
-                                        thread_rng().gen_range(0, removable_gin_list.len());
-                                    let removable_gin: usize =
-                                        removable_gin_list[removable_gin_index];
-
-                                    // println!("Node updated_gin = {}, removable_gin_list = {:?} x {}", node.gin, removable_gin_list, removable_gin);
-
-                                    node.iota += 1;
-                                    mutated_genome.push(node);
-
-                                    for n in sub_network_slice[1..].iter() {
-                                        if n.gin == removable_gin {
-                                            node_index += 1;
-                                            break;
-                                        } else {
-                                            mutated_genome.push(n.clone());
-                                            node_index += 1;
-                                        }
-                                    }
-                                } else {
-                                    mutated_genome.push(node);
-                                }
-                            }
-
-                            _ => {
-                                // Unknown structural mutation.
-                                println!("Unknown structural mutation behavior draw.");
-                            }
-                        }
-                    } else {
-                        // If we don't mutate this Neuron, we simply push it back to the genome,
-                        // unharmed ^^'.
-                        mutated_genome.push(node);
-                    }
-                }
-                _ => {
-                    // Structural mutation only aply on Neuron Node, so we simply push anything that is
-                    // not a Neuron back to the genome.
-                    mutated_genome.push(node);
-                }
+    /// Settles the last try of the (1+1) weight tuner, then clears the recurrent state:
+    /// 1. an unscored (NaN) try goes back to the accepted state, if any;
+    /// 2. without an accepted state, the current one is accepted;
+    /// 3. a fitness at least as good as the accepted one is accepted;
+    /// 4. otherwise the try goes back to the accepted state.
+    pub(crate) fn settle(&mut self) {
+        let accept = match &self.accepted {
+            _ if self.fitness.is_nan() => false,
+            None => true,
+            Some(accepted) => self.fitness >= accepted.fitness,
+        };
+        if accept {
+            self.accepted = Some(Accepted {
+                params: self.ann.genome.iter().map(|n| (n.w, n.sigma)).collect(),
+                fitness: self.fitness,
+            });
+        } else if let Some(accepted) = &self.accepted {
+            debug_assert_eq!(accepted.params.len(), self.ann.genome.len());
+            for (node, &(w, sigma)) in self.ann.genome.iter_mut().zip(&accepted.params) {
+                node.w = w;
+                node.sigma = sigma;
             }
-            node_index += 1;
+            self.fitness = accepted.fitness;
         }
+        self.ann.reset_state();
+    }
 
-        let mut mutated_network: Network<f32> = self.ann.clone();
-        mutated_network.genome = mutated_genome;
-        mutated_network.update();
 
-        // let mut neuron_list: Vec<usize> = mutated_network.genome.iter().filter(|n| n.allele == Allele::Neuron).map(|n| n.id).collect();
-        // neuron_list.sort();
-        // println!("Mutated Neuron ids = {:?}", neuron_list);
-        // println!("Mutated Genome:");
-        // Network::pretty_print(&mutated_network.genome);
-
-        // println!("Mutations : {:#?}", mutation_tracker);
-
-        if mutated_network.is_valid() {
-            self.ann = mutated_network;
-            Ok((updated_gin, new_neuron_id))
-        } else {
-            Err("Structural Mutation Failure.")
+    /// One step of the (1+1) weight tuner: settles the last try, then proposes new weights if
+    /// there is an accepted state to move from.
+    pub(crate) fn exploit(&mut self) {
+        self.settle();
+        if self.accepted.is_some() {
+            self.parametric_mutation();
         }
     }
 
 
-    /// Returns if a Neuron Node should be mutated or not by drawing a random number from a uniform
-    /// distribution [0, 1) and comparing it with the mutation probability `pm`.
-    fn roll_the_mutation_wheel(pm: f32) -> bool {
-        thread_rng().gen::<f32>() <= pm
+    /// Applies exactly one structural operator, drawn uniformly among those that apply, and
+    /// returns the updated `(gin, nn_id)` counters. The Specimen is then unscored.
+    ///
+    /// The network must be valid, `gin` at least every gin in it and `nn_id` above every Neuron id.
+    pub fn structural_mutation(&mut self, gin: usize, nn_id: usize) -> (usize, usize) {
+        use StructuralMutation::*;
+        let mut operators = [AddSubNetwork, RemoveSubNetwork, AddConnection, RemoveConnection, AddBias];
+        operators.shuffle(&mut thread_rng());
+        for operator in operators.iter() {
+            let applied = match operator {
+                AddSubNetwork => self.ann.add_subnetwork(gin, nn_id),
+                RemoveSubNetwork => self.ann.remove_subnetwork().then(|| (gin, nn_id)),
+                AddConnection => self.ann.add_connection(gin).map(|g| (g, nn_id)),
+                RemoveConnection => self.ann.remove_connection().then(|| (gin, nn_id)),
+                AddBias => self.ann.add_bias(gin).map(|g| (g, nn_id)),
+            };
+            if let Some(counters) = applied {
+                self.fitness = f32::NAN;
+                self.accepted = None;
+                return counters;
+            }
+        }
+        panic!("no structural operator applies: invalid network or stale nn_id");
     }
 
 
@@ -547,5 +404,195 @@ impl Specimen<f32> {
             deserialize_from(stream).expect("Fail to deserialize a Specimen from Bincode file.");
 
         specimen
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cge::{Source, TopologyKey};
+    use std::collections::BTreeSet;
+
+    /// `Specimen::new(1, 1)` with every weight at 0.5, so an evaluation on input 1 dirties it.
+    fn specimen() -> Specimen<f32> {
+        let mut s = Specimen::new(1, 1);
+        for node in s.ann.genome.iter_mut() {
+            node.w = 0.5;
+        }
+        s
+    }
+
+    fn params(s: &Specimen<f32>) -> Vec<(f32, f32)> {
+        s.ann.genome.iter().map(|n| (n.w, n.sigma)).collect()
+    }
+
+    fn dirty(s: &mut Specimen<f32>) {
+        s.update_input(&[1.0]);
+        s.evaluate();
+        assert!(s.ann.genome.iter().any(|n| n.is_neuron() && n.value != 0.0), "fixture not dirty");
+    }
+
+    fn assert_clean(s: &Specimen<f32>) {
+        assert!(s.ann.genome.iter().filter(|n| n.is_neuron()).all(|n| n.value == 0.0));
+    }
+
+    /// Settles at `first`, then tries new params scored `second`; returns (specimen, old, new params).
+    fn settle_then_try(first: f32, second: f32) -> (Specimen<f32>, Vec<(f32, f32)>, Vec<(f32, f32)>) {
+        let mut s = specimen();
+        s.fitness = first;
+        s.settle();
+        let old = params(&s);
+        for node in s.ann.genome.iter_mut() {
+            node.w += 0.5;
+            node.sigma = 0.3;
+        }
+        let new = params(&s);
+        s.fitness = second;
+        dirty(&mut s);
+        s.settle();
+        assert_clean(&s);
+        (s, old, new)
+    }
+
+    #[test]
+    fn settle_rules() {
+        // 1. NaN, no accepted state: nothing changes but the recurrent state.
+        let mut s = specimen();
+        let before = params(&s);
+        dirty(&mut s);
+        s.settle();
+        assert_eq!(params(&s), before);
+        assert!(s.fitness.is_nan());
+        assert!(s.accepted.is_none());
+        assert_clean(&s);
+
+        // 2. Scored, no accepted state: accepted as is.
+        let mut s = specimen();
+        s.fitness = 1.0;
+        dirty(&mut s);
+        s.settle();
+        assert_eq!(s.accepted, Some(Accepted { params: params(&s), fitness: 1.0 }));
+        assert_clean(&s);
+
+        // 3. Better: the new params are accepted.
+        let (s, _, new) = settle_then_try(1.0, 2.0);
+        assert_eq!(params(&s), new);
+        assert_eq!(s.accepted, Some(Accepted { params: new, fitness: 2.0 }));
+
+        // 4. Worse: back to the accepted state.
+        let (s, old, _) = settle_then_try(1.0, 0.5);
+        assert_eq!(params(&s), old);
+        assert_eq!(s.fitness, 1.0);
+        assert_eq!(s.accepted, Some(Accepted { params: old, fitness: 1.0 }));
+
+        // 5. Unscored: back to the accepted state.
+        let (s, old, _) = settle_then_try(1.0, f32::NAN);
+        assert_eq!(params(&s), old);
+        assert_eq!(s.fitness, 1.0);
+
+        // 6. -inf then -inf: an equal score is accepted.
+        let (s, _, new) = settle_then_try(f32::NEG_INFINITY, f32::NEG_INFINITY);
+        assert_eq!(s.accepted, Some(Accepted { params: new, fitness: f32::NEG_INFINITY }));
+    }
+
+    #[test]
+    fn parametric_mutation_unscores() {
+        let mut s = specimen();
+        s.fitness = 1.0;
+        s.settle();
+        let accepted = s.accepted.clone();
+        s.parametric_mutation();
+        assert!(s.fitness.is_nan());
+        assert_eq!(s.accepted, accepted);
+    }
+
+    fn total_inputs(key: &TopologyKey) -> usize {
+        key.inputs.values().map(Vec::len).sum()
+    }
+
+    fn parent_of(key: &TopologyKey, id: usize) -> Option<usize> {
+        key.inputs
+            .iter()
+            .find(|(_, inputs)| inputs.contains(&Source::Neuron(id)))
+            .map(|(&parent, _)| parent)
+    }
+
+    /// The spec's three "one operator per call" cases.
+    fn is_one_operator(before: &TopologyKey, after: &TopologyKey) -> bool {
+        let ids_before: BTreeSet<usize> = before.inputs.keys().copied().collect();
+        let ids_after: BTreeSet<usize> = after.inputs.keys().copied().collect();
+        let added: Vec<usize> = ids_after.difference(&ids_before).copied().collect();
+        let removed: BTreeSet<usize> = ids_before.difference(&ids_after).copied().collect();
+        let (b, a) = (total_inputs(before), total_inputs(after));
+
+        if added.is_empty() && removed.is_empty() {
+            return a == b + 1 || a + 1 == b;
+        }
+        if added.len() == 1 && removed.is_empty() {
+            return a == b + 1 + after.inputs[&added[0]].len();
+        }
+        if !added.is_empty() {
+            return false;
+        }
+        // One original sub-tree is gone: its top, plus everything under it.
+        let tops: Vec<usize> = removed
+            .iter()
+            .copied()
+            .filter(|&id| parent_of(before, id).map_or(true, |p| !removed.contains(&p)))
+            .collect();
+        if tops.len() != 1 {
+            return false;
+        }
+        let top = tops[0];
+        let mut subtree = BTreeSet::new();
+        let mut todo = vec![top];
+        while let Some(id) = todo.pop() {
+            subtree.insert(id);
+            todo.extend(before.inputs[&id].iter().filter_map(|s| match *s {
+                Source::Neuron(child) => Some(child),
+                _ => None,
+            }));
+        }
+        if subtree != removed {
+            return false;
+        }
+        // Survivors lose only the attachment and jumpers from removed ids; nobody gains anything.
+        let parent = parent_of(before, top);
+        ids_after.iter().all(|id| {
+            let expected: Vec<Source> = before.inputs[id]
+                .iter()
+                .copied()
+                .filter(|s| match *s {
+                    Source::Neuron(child) => !(Some(*id) == parent && child == top),
+                    Source::Forward(s) | Source::Recurrent(s) => !removed.contains(&s),
+                    _ => true,
+                })
+                .collect();
+            after.inputs[id] == expected
+        })
+    }
+
+    #[test]
+    fn structural_mutation_applies_one_operator() {
+        for &inputs in &[1_usize, 4] {
+            for _ in 0..250 {
+                let (network, gin, nn_id) = Network::grown(inputs, 2);
+                let mut s = Specimen::new(inputs, 2);
+                s.ann = network;
+                s.fitness = 1.0;
+                s.settle();
+                assert!(s.accepted.is_some());
+                let before = s.ann.topology_key();
+
+                let (new_gin, new_nn_id) = s.structural_mutation(gin, nn_id);
+
+                let after = s.ann.topology_key();
+                assert!(is_one_operator(&before, &after), "not one operator:\n{:?}\n{:?}", before, after);
+                assert!(new_gin >= gin && new_nn_id >= nn_id);
+                assert!(s.fitness.is_nan());
+                assert!(s.accepted.is_none());
+            }
+        }
     }
 }
