@@ -307,6 +307,33 @@ mod network {
             }
         }
     }
+
+    #[test]
+    /// A JumpRecurrent must read its source's previous output o(t-1) (CGE paper, Eq. 5), even
+    /// when the source neuron is evaluated earlier in the same pass (it sits to the right).
+    fn evaluation_jump_recurrent_reads_previous_step() {
+        // N0[ N1[ JR2 ], N2[ I0 ] ], α = 0 (identity activation), all weights 1.
+        let genome: Vec<Node<f32>> = vec![
+            Node::new(Neuron { id: 0 }, 1, 1.0, -1, 0),
+            Node::new(Neuron { id: 1 }, 2, 1.0, 0, 1),
+            Node::new(JumpRecurrent { source_id: 2 }, 3, 1.0, 1, 2),
+            Node::new(Neuron { id: 2 }, 4, 1.0, 0, 1),
+            Node::new(Input { label: 0 }, 5, 1.0, 1, 999),
+        ];
+        let mut net = Network {
+            genome,
+            input_map: vec![1.],
+            neuron_map: vec![0., 0., 0.],
+            neuron_indices_map: FnvHashMap::default(),
+            output_size: 1,
+            alpha: 0.0,
+        };
+        // Pass 1: N2 = 1, but JR2 still carries N2's previous output (0): 0 + 1.
+        assert_eq!(net.evaluate(), Some(vec![1.0]));
+        // Pass 2: N2 = 0, JR2 carries N2's pass-1 output (1): 1 + 0.
+        net.update_input(&[0.0]);
+        assert_eq!(net.evaluate(), Some(vec![1.0]));
+    }
 }
 
 
