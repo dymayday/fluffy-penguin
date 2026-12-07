@@ -276,41 +276,35 @@ impl Network<f32> {
         depth: u16,
         input_map: &[f32],
     ) -> Vec<Node<f32>> {
-        let mut subgenome: Vec<Node<f32>> = Vec::with_capacity(1 + input_map.len());
-        let gin: usize = new_neuron_gin;
+        let mut rng = thread_rng();
 
-        let mut input_node_vec: Vec<Node<f32>> = Network::gen_input_node_vector(gin + 1, input_map);
-        input_node_vec.shuffle(&mut thread_rng());
-
-        // New hidden neurons are only connected to a subset of inputs, approximately 50%,
-        // which makes the search for new structures "more stochastic".
-        let input_len_to_pick: usize = input_node_vec.len() / 2_usize;
-        // Or we can randomly pick inputs from the range of input available.
-        // let input_len_to_pick: usize = thread_rng().gen_range(1_usize, input_node_vec.len() + 1);
-
-        assert!(input_len_to_pick <= input_node_vec.len());
-        input_node_vec = input_node_vec[..input_len_to_pick].to_vec();
-
-        // We compute the number of Input Node this sub-network will have.
-        let input_size: usize = input_node_vec.len();
-        // And compute the iota value of the Neuron.
-        let iota: i32 = 1 - input_size as i32;
-
-        // The initial weight of the first node of a newly added sub-network is set to zero
-        // so as not to disturb the performance or behavior of the neural network.
-        let neuron: Node<f32> = Node::new(Neuron { id: neuron_id }, gin, 0.0, iota, depth + 1);
-        subgenome.push(neuron);
-
-        // Update each Input Node's GIN with their proper values.
-        for i in 0..input_node_vec.len() {
-            input_node_vec[i].gin = gin + 1 + i;
+        // New hidden neurons connect to about 50% of the inputs, chosen at random, which makes
+        // the search for new structures "more stochastic" (EANT2 2009).
+        let mut labels: Vec<usize> = (0..input_map.len()).filter(|_| rng.gen_bool(0.5)).collect();
+        if labels.is_empty() && !input_map.is_empty() {
+            labels.push(rng.gen_range(0, input_map.len()));
         }
 
-        // Append all the inputs of our newly created Neuron.
-        subgenome.append(&mut input_node_vec);
-
-        // Shrink the sub-network to fit its actual size in memory.
-        subgenome.shrink_to_fit();
+        let mut subgenome: Vec<Node<f32>> = Vec::with_capacity(1 + labels.len());
+        // The weight of a new neuron is zero, so as not to disturb the network.
+        subgenome.push(Node::new(
+            Neuron { id: neuron_id },
+            new_neuron_gin,
+            0.0,
+            1 - labels.len() as i32,
+            depth + 1,
+        ));
+        for (k, &label) in labels.iter().enumerate() {
+            let mut input = Node::new(
+                Input { label },
+                new_neuron_gin + 1 + k,
+                Node::random_weight(),
+                IOTA_INPUT_VALUE,
+                INPUT_NODE_DEPTH_VALUE,
+            );
+            input.value = input_map[label];
+            subgenome.push(input);
+        }
         subgenome
     }
 
