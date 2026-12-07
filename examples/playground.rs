@@ -397,7 +397,7 @@ fn _test_population_selection(
             for specimen in population.species.iter_mut() {
                 specimen.fitness = thread_rng().gen_range(0_i32, 101_i32) as f32;
             }
-            if _smi % cycle_per_structure == 0 {
+            if (_smi + 1) % cycle_per_structure == 0 {
                 population.evolve();
                 population.render("tmp/", print_jumper, print_weights);
             }

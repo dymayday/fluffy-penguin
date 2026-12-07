@@ -439,6 +439,23 @@ mod tests {
             .map(|(&parent, _)| parent)
     }
 
+    /// Returns whether two sorted source lists differ by inserting or removing a single element.
+    fn differs_by_one_source(before: &[Source], after: &[Source]) -> bool {
+        let (short, long) = if after.len() == before.len() + 1 {
+            (before, after)
+        } else if before.len() == after.len() + 1 {
+            (after, before)
+        } else {
+            return false;
+        };
+        let first_diff = short
+            .iter()
+            .zip(long.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(short.len());
+        short[first_diff..] == long[first_diff + 1..]
+    }
+
     /// The spec's three "one operator per call" cases.
     fn is_one_operator(before: &TopologyKey, after: &TopologyKey) -> bool {
         let ids_before: BTreeSet<usize> = before.inputs.keys().copied().collect();
@@ -448,7 +465,13 @@ mod tests {
         let (b, a) = (total_inputs(before), total_inputs(after));
 
         if added.is_empty() && removed.is_empty() {
-            return a == b + 1 || a + 1 == b;
+            let changed: Vec<usize> = ids_before
+                .iter()
+                .copied()
+                .filter(|id| before.inputs[id] != after.inputs[id])
+                .collect();
+            return changed.len() == 1
+                && differs_by_one_source(&before.inputs[&changed[0]], &after.inputs[&changed[0]]);
         }
         if added.len() == 1 && removed.is_empty() {
             return a == b + 1 + after.inputs[&added[0]].len();
@@ -515,6 +538,50 @@ mod tests {
                 assert!(s.accepted.is_none());
             }
         }
+    }
+
+    #[test]
+    fn is_one_operator_rejects_multi_edit_same_neuron_set() {
+        use std::collections::BTreeMap;
+        let key = |roots: Vec<usize>, entries: Vec<(usize, Vec<Source>)>| -> TopologyKey {
+            let mut inputs = BTreeMap::new();
+            for (id, mut srcs) in entries {
+                srcs.sort();
+                inputs.insert(id, srcs);
+            }
+            TopologyKey { roots, inputs }
+        };
+
+        // Single add or single remove on one neuron is accepted.
+        let base = key(vec![0], vec![(0, vec![Source::Input(0), Source::Input(1)])]);
+        let added_one = key(vec![0], vec![(0, vec![Source::Input(0), Source::Input(1), Source::Bias])]);
+        let removed_one = key(vec![0], vec![(0, vec![Source::Input(0)])]);
+        assert!(is_one_operator(&base, &added_one));
+        assert!(is_one_operator(&base, &removed_one));
+
+        // Net +1 on one neuron, but replaced I1 with Bias + JR0 (two additions + one removal).
+        let replaced_and_added = key(
+            vec![0],
+            vec![(0, vec![Source::Input(0), Source::Bias, Source::Recurrent(0)])],
+        );
+        assert!(!is_one_operator(&base, &replaced_and_added));
+
+        // Net +1 across two neurons (N0 +2, N1 -1): must be rejected.
+        let two_before = key(
+            vec![0, 1],
+            vec![
+                (0, vec![Source::Input(0)]),
+                (1, vec![Source::Input(0), Source::Input(1)]),
+            ],
+        );
+        let two_after = key(
+            vec![0, 1],
+            vec![
+                (0, vec![Source::Input(0), Source::Bias, Source::Recurrent(0)]),
+                (1, vec![Source::Input(0)]),
+            ],
+        );
+        assert!(!is_one_operator(&two_before, &two_after));
     }
 
     /// The crossover fixture (1 input): N0[I0, N1[I0, N3[I0]], N2[I0, JR3, JF3]], where A's JR3
