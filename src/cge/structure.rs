@@ -722,6 +722,42 @@ mod tests {
     }
 
     #[test]
+    fn crossover_scales_with_many_neurons() {
+        use crate::genetic_algorithm::Specimen;
+        use std::time::{Duration, Instant};
+
+        // Two parents sharing 8,000 hidden neurons (16,001 genes): O(M*L) and O(M^2) paths take seconds.
+        let hidden = 8_000_usize;
+        let mut gin = 1_usize;
+        let mut genome = Vec::with_capacity(1 + hidden * 2);
+        genome.push(n(0, gin, hidden as i32, 0));
+        gin += 1;
+        for id in 1..=hidden {
+            genome.push(n(id, gin, 1, 1));
+            gin += 1;
+            genome.push(i(0, gin));
+            gin += 1;
+        }
+        let mut a = Specimen::new(4, 1);
+        a.ann = net(genome, 4, 1);
+        a.fitness = 1.0;
+        let mut b = a.clone();
+        b.ann.add_bias(gin).expect("add_bias applies");
+        b.fitness = 0.5;
+
+        let start = Instant::now();
+        let mut last_len = 0;
+        for _ in 0..5 {
+            let child = Specimen::crossover(&a, &b);
+            last_len = child.ann.genome.len();
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(last_len, 1 + hidden * 2 + 1);
+        assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+    }
+
+    #[test]
     fn add_connection_handles_child_and_forward_from_same_neuron() {
         // N0 already has N1, JF(1), I0, and JR(0..=2); N1 and N2 have all their Inputs and JRs.
         // The only remaining valid connection in the entire network is JF(2) on N0.

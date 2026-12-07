@@ -209,11 +209,13 @@ impl Specimen<f32> {
     /// Returns the offspring of two Specimens: the union of their structures, with the fitter
     /// parent's genes on conflicts. The child is unscored.
     pub fn crossover(father: &Specimen<f32>, mother: &Specimen<f32>) -> Specimen<f32> {
-        let mut child = father.clone();
-        child.ann = Network::crossover(&father.ann, &mother.ann, father.fitness, mother.fitness);
-        child.fitness = f32::NAN;
-        child.accepted = None;
-        child
+        Specimen {
+            input_size: father.input_size,
+            output_size: father.output_size,
+            ann: Network::crossover(&father.ann, &mother.ann, father.fitness, mother.fitness),
+            fitness: f32::NAN,
+            accepted: None,
+        }
     }
 
 
