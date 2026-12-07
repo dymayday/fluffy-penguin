@@ -95,18 +95,19 @@ impl Specimen<f32> {
         let tau_p: f32 = 1.0 / (2.0 * n).sqrt();
 
         // Denotes a draw from the standard normal distribution.
-        let nu: f32 = thread_rng().sample(StandardNormal) as f32;
-
+        let mut rng = thread_rng();
+        let nu: f32 = rng.sample(StandardNormal) as f32;
 
         for node in &mut self.ann.genome {
             // Learning rate value of the current chromosome.
             let sigma: f32 = node.sigma;
 
-            // denotes a separate draw from the standard normal distribution for each node.
-            let nu_i: f32 = thread_rng().sample(StandardNormal) as f32;
+            // Independent standard normal draws for step-size adaptation and the weight move.
+            let nu_i: f32 = rng.sample(StandardNormal) as f32;
+            let weight_nu: f32 = rng.sample(StandardNormal) as f32;
 
-            // Compute the learning rate matated value.
-            let mut sigma_p: f32 = sigma * (tau_p * nu + tau * nu_i).exp() as f32;
+            // Compute the learning rate mutated value.
+            let mut sigma_p: f32 = sigma * (tau_p * nu + tau * nu_i).exp();
 
             // Since standard deviations very close to zero are unwanted (they will have on average
             // a negligible effect), the following boundary rule is used to force step
@@ -116,24 +117,11 @@ impl Specimen<f32> {
             }
 
             // Compute a new mutated connection weight.
-            let w_p: f32 = node.w + sigma_p * nu_i;
+            let w_p: f32 = node.w + sigma_p * weight_nu;
 
-            // // Assign the new mutated learning rate value to the Node.
-            // node.sigma = sigma_p;
-            // // Assign the new mutated weight to the Node.
-            // node.w = w_p;
-
-            // Curtaining the weight and sigma values.
-            // if sigma_p < -10.0 || w_p < -10.0 || sigma_p > 10.0 || w_p > 10.0 {
-            if !(-10.0..=10.0).contains(&w_p) {
-                // Do nothing.
-                // if w_p > 10.0 { node.w = 10.0; }
-                // else { node.w = -10.0; }
-                // node.sigma = sigma_p;
-            } else {
-                // Assign the new mutated learning rate value to the Node.
-                node.sigma = sigma_p;
-                // Assign the new mutated weight to the Node.
+            // Always apply sigma_p so an oversized sigma can adapt even when w_p is out of bounds.
+            node.sigma = sigma_p;
+            if (-10.0..=10.0).contains(&w_p) {
                 node.w = w_p;
             }
         }
@@ -382,6 +370,62 @@ mod tests {
         s.parametric_mutation();
         assert!(s.fitness.is_nan());
         assert_eq!(s.accepted, accepted);
+    }
+
+    #[test]
+    fn parametric_mutation_weight_step_is_unbiased() {
+        // 2 inputs + 1 output -> n = 3 genes. Reusing nu_i for both sigma_p and w_p biases
+        // E[Δw] to ~+0.67 * sigma (+0.067 here).
+        let mut s = Specimen::new(2, 1);
+        let trials = 40_000_usize;
+        let mut sum = 0.0_f64;
+        for _ in 0..trials {
+            s.ann.genome[0].w = 0.0;
+            s.ann.genome[0].sigma = 0.1;
+            s.parametric_mutation();
+            sum += f64::from(s.ann.genome[0].w);
+        }
+        let mean = sum / trials as f64;
+        assert!(mean.abs() < 0.01, "expected mean weight step ~0, got {}", mean);
+    }
+
+    #[test]
+    fn parametric_mutation_updates_sigma_when_weight_out_of_range() {
+        // Oversized sigma: w_p almost always falls outside [-10, 10], yet sigma must still update
+        // while w stays unchanged.
+        let mut s = Specimen::new(1, 1);
+        let mut out_of_range = 0_usize;
+        for _ in 0..50 {
+            s.ann.genome[0].w = 0.0;
+            s.ann.genome[0].sigma = 1_000_000.0;
+            s.parametric_mutation();
+            if s.ann.genome[0].w == 0.0 {
+                out_of_range += 1;
+                assert_ne!(
+                    s.ann.genome[0].sigma, 1_000_000.0,
+                    "sigma was not updated on an out-of-range weight proposal"
+                );
+                assert!(s.ann.genome[0].sigma >= LEARNING_RATE_THRESHOLD);
+            }
+        }
+        assert!(out_of_range > 0, "expected at least one out-of-range proposal");
+
+        // Undersized sigma at the boundary w = 10.0: out-of-range proposals still apply the floor.
+        let mut boundary_oob = 0_usize;
+        for _ in 0..100 {
+            s.ann.genome[0].w = 10.0;
+            s.ann.genome[0].sigma = 1e-6;
+            s.parametric_mutation();
+            if s.ann.genome[0].w == 10.0 {
+                boundary_oob += 1;
+                assert!(
+                    s.ann.genome[0].sigma >= LEARNING_RATE_THRESHOLD,
+                    "sigma floor not applied on out-of-range proposal: {}",
+                    s.ann.genome[0].sigma
+                );
+            }
+        }
+        assert!(boundary_oob > 0, "expected at least one out-of-range boundary proposal");
     }
 
     fn total_inputs(key: &TopologyKey) -> usize {
