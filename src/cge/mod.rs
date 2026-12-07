@@ -12,3 +12,4 @@ mod node;
 
 pub use self::network::Network;
 pub use self::node::{Allele, Node, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
+pub(crate) use self::node::Source;

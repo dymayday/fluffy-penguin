@@ -485,22 +485,14 @@ impl Network<f32> {
     /// Update the attributes of the network.
     pub fn update_network_attributes(&mut self) {
         self.neuron_indices_map = Network::compute_neuron_indices(&self.genome);
+    }
 
-        let neuron_id_max: usize = *self
-            .genome
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { id } = n.allele {
-                    Some(id)
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<usize>>()
-            .iter()
-            .max()
-            .unwrap();
-        self.neuron_map = vec![0.0_f32; neuron_id_max + 1];
+
+    /// Clears the recurrent state: every Neuron's previous output goes back to 0.
+    pub(crate) fn reset_state(&mut self) {
+        for node in self.genome.iter_mut().filter(|n| n.is_neuron()) {
+            node.value = 0.0;
+        }
     }
 
 
@@ -624,6 +616,7 @@ impl Network<f32> {
                     // store it as an input to the rest ro the genome
                     neuron_input_stack.push(neuron_value * node.w);
                 }
+                Bias => neuron_input_stack.push(node.w),
                 NaN => {}
             }
         }
@@ -1362,6 +1355,14 @@ impl Network<f32> {
                             stack.push("[label=\"\"]".to_string());
                         }
                     }
+                    Bias => {
+                        stack.push("B".to_string());
+                        if print_weight {
+                            stack.push(format!("[label=\"{w:.3}\"]", w = node.w));
+                        } else {
+                            stack.push("[label=\"\"]".to_string());
+                        }
+                    }
                     NaN => {
                         // Do nothing because the is Not a Node.
                     }
@@ -1412,6 +1413,7 @@ impl Network<f32> {
                     JumpForward { source_id } => print!("{:^9}|", format!(" JF{:<3}", source_id)),
                     JumpRecurrent { source_id } => print!("{:^9}|", format!(" JR{:<3}", source_id)),
                     NaN => print!("{:^9}|", format!(" X{:<3}", 'x')),
+                    Bias => print!("{:^9}|", " B"),
                 }
             }
             println!();
@@ -1488,6 +1490,7 @@ impl Network<f32> {
                     JumpForward { source_id } => print!("{:^9}|", format!(" JF{:<3}", source_id)),
                     JumpRecurrent { source_id } => print!("{:^9}|", format!(" JR{:<3}", source_id)),
                     NaN => print!("{:^9}|", format!(" X{:<3}", 'x')),
+                    Bias => print!("{:^9}|", " B"),
                 }
             }
             println!();
