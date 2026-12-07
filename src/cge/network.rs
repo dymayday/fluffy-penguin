@@ -6,9 +6,9 @@
 
 use crate::activation::TransferFunctionTrait;
 use crate::cge::node::Allele::*;
-use crate::cge::node::{Node, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
+use crate::cge::node::{Node, Source, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
 use crate::utils::create_parent_directory;
-use fnv::FnvHashMap;
+use fnv::{FnvHashMap, FnvHashSet};
 use rand::{thread_rng, Rng};
 use std::fs::File;
 use std::io::BufWriter;
@@ -845,12 +845,14 @@ impl Network<f32> {
         let (sub_net_of_input_2, mut sub_net_of_neuron_2) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_2);
 
+        let mut gins: FnvHashSet<usize> = sub_net_of_input_1.iter().map(|n| n.gin).collect();
+        let mut sources: FnvHashSet<Option<Source>> =
+            sub_net_of_input_1.iter().map(|n| n.allele.source()).collect();
         let mut sub_net_of_input_merged: Vec<&Node<f32>> = sub_net_of_input_1;
         for node in sub_net_of_input_2 {
-            let is_new = sub_net_of_input_merged
-                .iter()
-                .all(|n| n.gin != node.gin && n.allele.source() != node.allele.source());
-            if is_new {
+            if !gins.contains(&node.gin) && !sources.contains(&node.allele.source()) {
+                gins.insert(node.gin);
+                sources.insert(node.allele.source());
                 sub_net_of_input_merged.push(node);
             }
         }

@@ -261,12 +261,12 @@ impl Network<f32> {
     pub(crate) fn add_connection(&mut self, gin: usize) -> Option<usize> {
         let parsed = self.parse()?;
         let mut rng = thread_rng();
-        let has = |t: &ParsedNeuron, source: Source| t.inputs.iter().any(|&(_, s)| s == source);
-
         let mut candidates: Vec<(&ParsedNeuron, Vec<Vec<Allele>>)> = Vec::new();
         for target in &parsed {
+            let present: FnvHashSet<Source> = target.inputs.iter().map(|&(_, s)| s).collect();
+            let has = |source: Source| present.contains(&source);
             let mut kinds: Vec<Vec<Allele>> = vec![(0..self.input_map.len())
-                .filter(|&label| !has(target, Source::Input(label)))
+                .filter(|&label| !has(Source::Input(label)))
                 .map(|label| Input { label })
                 .collect()];
             if target.depth.checked_add(1).is_some() {
@@ -275,14 +275,14 @@ impl Network<f32> {
                     parsed
                         .iter()
                         .filter(|s| s.depth > target.depth)
-                        .filter(|s| !has(target, Source::Neuron(s.id)) && !has(target, Source::Forward(s.id)))
+                        .filter(|s| !has(Source::Neuron(s.id)) && !has(Source::Forward(s.id)))
                         .map(|s| JumpForward { source_id: s.id })
                         .collect(),
                 );
                 kinds.push(
                     parsed
                         .iter()
-                        .filter(|s| !has(target, Source::Recurrent(s.id)))
+                        .filter(|s| !has(Source::Recurrent(s.id)))
                         .map(|s| JumpRecurrent { source_id: s.id })
                         .collect(),
                 );
@@ -609,5 +609,24 @@ mod tests {
         let before = network.clone();
         assert_eq!(network.add_subnetwork(4, 1), None);
         assert_eq!(network, before);
+    }
+
+    #[test]
+    fn crossover_and_add_connection_scale_with_wide_neurons() {
+        use std::time::{Duration, Instant};
+        // One output with 40,000 direct inputs: a scan per input makes these take tens of seconds.
+        let a = Network::new(40_000, 1);
+        let mut b = a.clone();
+        assert_eq!(b.add_bias(40_001), Some(40_002));
+        let mut full = a.clone();
+
+        let start = Instant::now();
+        let child = Network::crossover(&a, &b, 1.0, 1.0);
+        // Every input is connected already: only JR(0) can be added.
+        assert_eq!(full.add_connection(40_001), Some(40_002));
+        let elapsed = start.elapsed();
+
+        assert_eq!(child.genome.len(), 40_002);
+        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
     }
 }

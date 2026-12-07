@@ -12,7 +12,8 @@ use std::collections::HashSet;
 const EXPORT_CPU_COUNT: usize = 4;
 /// Default probability that a child is the crossover of two seeds rather than a mutated seed.
 const DEFAULT_CROSSOVER_RATE: f32 = 0.5;
-/// Attempts at a child with a new structure before the last one is kept anyway.
+/// Attempts at a child with a new structure, then as many mutation-only attempts, before the
+/// last one is kept anyway.
 const CHILD_TRIES: usize = 10;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -157,14 +158,19 @@ impl Population<f32> {
         let mut structures: HashSet<TopologyKey> = seeds.iter().map(|s| s.ann.topology_key()).collect();
         let mut children: Vec<Specimen<f32>> = Vec::with_capacity(size - seeds.len());
         while seeds.len() + children.len() < size {
-            let mut child = self.make_child(&seeds);
-            for _ in 1..CHILD_TRIES {
-                if !structures.contains(&child.ann.topology_key()) {
+            let mut child = self.make_child(&seeds, self.crossover_rate);
+            let mut key = child.ann.topology_key();
+            for attempt in 1..2 * CHILD_TRIES {
+                if !structures.contains(&key) {
                     break;
                 }
-                child = self.make_child(&seeds);
+                // Crossovers of the same seeds can keep rebuilding one union: after CHILD_TRIES
+                // duplicates, only mutations are tried.
+                let crossover_rate = if attempt < CHILD_TRIES { self.crossover_rate } else { 0.0 };
+                child = self.make_child(&seeds, crossover_rate);
+                key = child.ann.topology_key();
             }
-            structures.insert(child.ann.topology_key());
+            structures.insert(key);
             children.push(child);
         }
 
@@ -217,9 +223,9 @@ impl Population<f32> {
 
     /// A child of the seeds: a crossover of two of them with probability `crossover_rate`,
     /// otherwise (or if that crossover is rejected) one seed with one structural mutation.
-    fn make_child(&mut self, seeds: &[Specimen<f32>]) -> Specimen<f32> {
+    fn make_child(&mut self, seeds: &[Specimen<f32>], crossover_rate: f32) -> Specimen<f32> {
         let mut rng = thread_rng();
-        if seeds.len() >= 2 && rng.gen_bool(f64::from(self.crossover_rate)) {
+        if seeds.len() >= 2 && rng.gen_bool(f64::from(crossover_rate)) {
             let pair = index::sample(&mut rng, seeds.len(), 2);
             if let Some(child) = Population::crossover_child(&seeds[pair.index(0)], &seeds[pair.index(1)]) {
                 return child;
@@ -510,14 +516,14 @@ mod tests {
         assert_eq!((population.gin, population.nn_id), (8, 3));
         population.set_crossover_rate(1.0);
 
-        let fallback = population.make_child(&[p_bias.clone(), q_bias.clone()]);
+        let fallback = population.make_child(&[p_bias.clone(), q_bias.clone()], 1.0);
         assert!(fallback.ann.is_valid());
         assert!(fallback.fitness.is_nan());
         assert!(fallback.ann.genome.len() <= 7);
         let key = fallback.ann.topology_key();
         assert!(key != p_bias.ann.topology_key() && key != q_bias.ann.topology_key());
 
-        let union = population.make_child(&[p, q]);
+        let union = population.make_child(&[p, q], 1.0);
         assert_eq!(union.ann.genome.len(), 6);
         let neurons: Vec<usize> = union.ann.topology_key().inputs.keys().copied().collect();
         assert_eq!(neurons, vec![0, 1, 2]);
@@ -695,5 +701,21 @@ mod tests {
     #[should_panic]
     fn crossover_rate_nan_panics() {
         pop(2, 1, 1).set_crossover_rate(f32::NAN);
+    }
+
+    #[test]
+    fn crossover_rate_one_does_not_stall() {
+        // `with_bias` contains `a`, so every crossover of the two rebuilds `with_bias`.
+        let seeds = vec![spec(a(), 1.0), spec(with_bias(), 1.0)];
+        let keys: Vec<_> = seeds.iter().map(|s| s.ann.topology_key()).collect();
+        let mut population = with_species(pop(4, 1, 1), seeds);
+        population.species.push(spec(a(), f32::NAN));
+        population.set_crossover_rate(1.0);
+
+        population.evolve();
+
+        assert_eq!(seed_count(&population), 2);
+        let child = population.species[2].ann.topology_key();
+        assert!(!keys.contains(&child), "the only child duplicates a seed");
     }
 }
