@@ -566,45 +566,6 @@ impl Network<f32> {
     }
 
 
-    /// Build a vector of GIN value from a slice.
-    pub fn build_ref_input_subnetwork<'a>(genome: &[&'a Node<f32>]) -> Vec<&'a Node<f32>> {
-        let genome_len: usize = genome.len();
-        let mut inputs: Vec<&Node<f32>> = Vec::with_capacity(genome_len);
-
-        let mut iota: i32 = genome[0].iota;
-        let mut i: usize = 1;
-
-
-        while iota != 1 && i < genome_len {
-            let node: &Node<f32> = genome[i];
-
-            match node.allele {
-                Neuron { .. } => {
-                    let mut iota_tmp = node.iota;
-                    inputs.push(node);
-
-                    i += 1;
-
-                    while iota_tmp != 1 && i < genome_len {
-                        let node: &Node<f32> = genome[i];
-                        iota_tmp += node.iota;
-                        i += 1;
-                    }
-                    iota += 1;
-                }
-                _ => {
-                    i += 1;
-                    iota += node.iota;
-                    inputs.push(node);
-                }
-            }
-        }
-
-        inputs.dedup_by(|a, b| a.gin.eq(&b.gin));
-        inputs
-    }
-
-
     /// The spec's "fitter parent": a scored fitness beats NaN, a higher one beats a lower one,
     /// and the first argument wins a tie or two NaNs.
     pub(crate) fn first_is_fitter(fitness_1: f32, fitness_2: f32) -> bool {
@@ -616,7 +577,14 @@ impl Network<f32> {
     }
 
 
-    /// Third and last refactoring of the crossover operator !
+    /// The child of two networks: the union of their structures, aligned by gin. On a shared
+    /// gin or a shared source key, the fitter parent's gene wins. The child has a clean recurrent
+    /// state.
+    ///
+    /// # Panics
+    ///
+    /// If a parent's genome doesn't parse, or if the parents' outputs differ: both parents must
+    /// come from one innovation history (the same population's constructors and operators).
     pub fn crossover(
         network_1: &Network<f32>,
         network_2: &Network<f32>,
@@ -715,6 +683,10 @@ impl Network<f32> {
 
 
     /// Build a sub-network of inputs in a lookup table (HashMap) and store the order in a Vector.
+    ///
+    /// # Panics
+    ///
+    /// If the genome doesn't parse.
     pub fn build_subnetworks_lookup_table(
         network: &Network<f32>,
     ) -> (Vec<usize>, FnvHashMap<usize, Vec<&Node<f32>>>) {
@@ -881,49 +853,6 @@ impl Network<f32> {
                 }
             }
         }
-    }
-
-
-    /// Recombine the sub-networks into a linear genome.
-    fn _recombine_subnetworks_recursive<'a>(
-        output_node_gin_vector: &[usize],
-        gin_neuron_map: &FnvHashMap<usize, &'a Node<f32>>,
-        merged_sub_net_hm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
-    ) -> Vec<Node<f32>> {
-        let mut recombined_genome: Vec<Node<f32>> = Vec::new();
-
-        for gin in output_node_gin_vector {
-            // println!("Looking for gin {}", gin);
-            let _output_neuron_ref: &Node<f32> = gin_neuron_map.get(gin).unwrap();
-            let mut output_neuron: Node<f32> = _output_neuron_ref.clone();
-
-            let _neurons_input_ref: Vec<&Node<f32>> = merged_sub_net_hm.get(gin).unwrap().to_vec();
-            let neurons_inputs: Vec<Node<f32>> =
-                _neurons_input_ref.iter().map(|n| (*n).clone()).collect();
-
-            // We update the iota of each output Neuron while passing by...
-            output_neuron.iota = 1 - neurons_inputs.len() as i32;
-            recombined_genome.push(output_neuron);
-
-            for input_node in neurons_inputs {
-                // println!("\tInput_node {}", input_node.gin);
-                if let Neuron { .. } = input_node.allele {
-                    let input_neuron_node = input_node.clone();
-
-                    let mut recombined_sub_genome = Network::_recombine_subnetworks_recursive(
-                        &[input_neuron_node.gin],
-                        gin_neuron_map,
-                        merged_sub_net_hm,
-                    );
-
-                    recombined_genome.append(&mut recombined_sub_genome);
-                } else {
-                    recombined_genome.push(input_node);
-                }
-            }
-        }
-
-        recombined_genome
     }
 
 

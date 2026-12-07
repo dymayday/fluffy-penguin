@@ -711,6 +711,9 @@ mod tests {
     }
 
     #[test]
+    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
+    // the limit; optimized builds are too fast to tell the two apart.
+    #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn crossover_and_add_connection_scale_with_wide_neurons() {
         use std::time::{Duration, Instant};
         // One output with 40,000 direct inputs: a scan per input makes these take tens of seconds.
@@ -730,10 +733,13 @@ mod tests {
     }
 
     #[test]
+    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
+    // the limit; optimized builds are too fast to tell the two apart.
+    #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn add_connection_scales_with_many_neurons() {
         use std::time::{Duration, Instant};
-        // 1 output with 2,000 hidden children, 4 inputs: an O(M^2) scan over neurons takes seconds.
-        let hidden = 2_000_usize;
+        // 1 output with 4,000 hidden children, 4 inputs: an O(M^2) scan over neurons takes ~20 s.
+        let hidden = 4_000_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + hidden * 2);
         genome.push(n(0, gin, hidden as i32, 0));
@@ -758,13 +764,16 @@ mod tests {
     }
 
     #[test]
+    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
+    // the limit; optimized builds are too fast to tell the two apart.
+    #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn crossover_scales_with_many_neurons() {
         use crate::genetic_algorithm::Specimen;
         use std::time::{Duration, Instant};
 
-        // Two parents sharing 16,000 hidden neurons (32,001 genes): O(M*L) and O(M^2) paths take
-        // many seconds on a single crossover, while the linear implementation takes tens of ms.
-        let hidden = 16_000_usize;
+        // Two parents sharing 32,000 hidden neurons (64,001 genes): O(M*L) and O(M^2) paths take
+        // ~17 s on a single crossover, while the linear implementation takes a fraction of a second.
+        let hidden = 32_000_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + hidden * 2);
         genome.push(n(0, gin, hidden as i32, 0));
@@ -791,14 +800,17 @@ mod tests {
     }
 
     #[test]
+    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
+    // the limit; optimized builds are too fast to tell the two apart.
+    #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn remove_subnetwork_skips_emptied_neurons_before_allocating() {
         use std::time::{Duration, Instant};
 
-        // N0 has 20,000 direct inputs plus 800 hidden pairs (H_k[I0], D_k[JR(H_k)]).
+        // N0 has 40,000 direct inputs plus 1,600 hidden pairs (H_k[I0], D_k[JR(H_k)]).
         // Trying to remove any H_k empties D_k; skipping provably invalid candidates before
-        // allocating/cloning the genome keeps this instant instead of cloning 20,000+ genes 800 times.
-        let inputs = 20_000_usize;
-        let pairs = 800_usize;
+        // allocating/cloning the genome keeps this instant instead of cloning 40,000+ genes 1,600 times.
+        let inputs = 40_000_usize;
+        let pairs = 1_600_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + inputs + pairs * 4);
         genome.push(n(0, gin, (inputs + pairs * 2) as i32, 0));
