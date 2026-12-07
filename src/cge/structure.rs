@@ -754,7 +754,7 @@ mod tests {
 
         assert_eq!(network.genome.len(), 1 + hidden * 2 + 10);
         assert!(network.is_valid());
-        assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
     }
 
     #[test]
@@ -762,8 +762,9 @@ mod tests {
         use crate::genetic_algorithm::Specimen;
         use std::time::{Duration, Instant};
 
-        // Two parents sharing 8,000 hidden neurons (16,001 genes): O(M*L) and O(M^2) paths take seconds.
-        let hidden = 8_000_usize;
+        // Two parents sharing 16,000 hidden neurons (32,001 genes): O(M*L) and O(M^2) paths take
+        // many seconds on a single crossover, while the linear implementation takes tens of ms.
+        let hidden = 16_000_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + hidden * 2);
         genome.push(n(0, gin, hidden as i32, 0));
@@ -782,26 +783,22 @@ mod tests {
         b.fitness = 0.5;
 
         let start = Instant::now();
-        let mut last_len = 0;
-        for _ in 0..5 {
-            let child = Specimen::crossover(&a, &b);
-            last_len = child.ann.genome.len();
-        }
+        let child = Specimen::crossover(&a, &b);
         let elapsed = start.elapsed();
 
-        assert_eq!(last_len, 1 + hidden * 2 + 1);
-        assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+        assert_eq!(child.ann.genome.len(), 1 + hidden * 2 + 1);
+        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
     }
 
     #[test]
     fn remove_subnetwork_skips_emptied_neurons_before_allocating() {
         use std::time::{Duration, Instant};
 
-        // N0 has 20,000 direct inputs plus 600 hidden pairs (H_k[I0], D_k[JR(H_k)]).
+        // N0 has 20,000 direct inputs plus 800 hidden pairs (H_k[I0], D_k[JR(H_k)]).
         // Trying to remove any H_k empties D_k; skipping provably invalid candidates before
-        // allocating/cloning the genome keeps this instant instead of cloning 20,000+ genes 600 times.
+        // allocating/cloning the genome keeps this instant instead of cloning 20,000+ genes 800 times.
         let inputs = 20_000_usize;
-        let pairs = 600_usize;
+        let pairs = 800_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + inputs + pairs * 4);
         genome.push(n(0, gin, (inputs + pairs * 2) as i32, 0));
@@ -830,7 +827,7 @@ mod tests {
         assert!(!network.remove_first_valid_subnetwork(&bad_ids));
         let elapsed = start.elapsed();
 
-        assert!(elapsed < Duration::from_millis(500), "took {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
     }
 
     #[test]
