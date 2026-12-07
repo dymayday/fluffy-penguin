@@ -555,16 +555,11 @@ impl Network<f32> {
                     neuron_input_stack.push(input_value);
                 }
                 JumpRecurrent { source_id } => {
-                    // fetch the output value of the neuron
-                    // * If it's already been compute in this evaluation process, take that
-                    // evaluation
-                    //  * Otherwise take the inherent `.value` of the node (from the last
-                    //  evaluation call)
+                    // A recurrent connection carries the source neuron's previous output o(t-1)
+                    // (CGE paper, Eq. 5), even if the source was already evaluated in this pass.
+                    // `.value` is only updated after the whole pass, so it still holds o(t-1).
                     let source_node_idx = *neuron_id_to_idx.get(source_id)?;
-                    let source_neuron_value = neuron_id_to_value
-                        .get(source_id)
-                        .unwrap_or(&self.genome[source_node_idx].value);
-                    let value = node.w * source_neuron_value;
+                    let value = node.w * self.genome[source_node_idx].value;
                     neuron_input_stack.push(value);
                 }
                 JumpForward { source_id } => {
