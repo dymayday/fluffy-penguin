@@ -1,7 +1,5 @@
-use crate::cge::Allele::Neuron;
-use crate::cge::{Network, Node};
+use crate::cge::Network;
 use crate::genetic_algorithm::mutation::StructuralMutation;
-use fnv::FnvHashMap;
 use rand::distributions::StandardNormal;
 use rand::{seq::SliceRandom, thread_rng, Rng};
 use std::process;
@@ -208,137 +206,14 @@ impl Specimen<f32> {
     }
 
 
-    /// Returns the offspring of two Specimens.
+    /// Returns the offspring of two Specimens: the union of their structures, with the fitter
+    /// parent's genes on conflicts. The child is unscored.
     pub fn crossover(father: &Specimen<f32>, mother: &Specimen<f32>) -> Specimen<f32> {
-        let mut specimen = father.clone();
-
-        let (father, mother) = Specimen::sort_specimens_genome(father, mother);
-        specimen.ann = Network::crossover(&father.ann, &mother.ann, father.fitness, mother.fitness);
-
-        specimen.update();
-
-        // This is a brand new born offspring so its fitness is null.
-        specimen.fitness = 0.0;
-
-        specimen
-    }
-
-
-    /// Sort the second genome according to the order of the first one.
-    pub fn sort_specimens_genome(
-        specimen_1: &Specimen<f32>,
-        specimen_2: &Specimen<f32>,
-    ) -> (Specimen<f32>, Specimen<f32>) {
-        let genome_1 = &specimen_1.ann.genome;
-        let genome_2 = &specimen_2.ann.genome;
-
-        let genome_1_len: usize = genome_1.len();
-        let genome_2_len: usize = genome_2.len();
-
-        let mut genome_sorted: Vec<Node<f32>> = Vec::with_capacity(genome_1_len + genome_2_len);
-
-        // Let's build a vector containing the GIN of each the Neurons in each genome.
-        let n1_gin_vector: Vec<usize> = genome_1
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { .. } = n.allele {
-                    Some(n.gin)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        let n2_gin_vector: Vec<usize> = genome_2
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { .. } = n.allele {
-                    Some(n.gin)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-
-        let ref_specimen;
-        let mut other_specimen;
-
-        let other_genome;
-
-        let mut ref_gin_v: Vec<usize>;
-        let other_gin_v: Vec<usize>;
-
-        let other_neuron_gin_map: FnvHashMap<usize, usize>;
-
-        if n1_gin_vector.len() >= n2_gin_vector.len() {
-            ref_specimen = specimen_1;
-            other_specimen = specimen_2.clone();
-
-            other_genome = genome_2;
-
-            ref_gin_v = n1_gin_vector;
-            other_gin_v = n2_gin_vector;
-
-            // ref_neuron_gin_map = Network::compute_neurons_gin_indices_map(&genome_1);
-            other_neuron_gin_map = Network::compute_neurons_gin_indices_map(genome_2);
-        } else {
-            ref_specimen = specimen_2;
-            other_specimen = specimen_1.clone();
-
-            other_genome = genome_1;
-
-            ref_gin_v = n2_gin_vector;
-            other_gin_v = n1_gin_vector;
-
-            // ref_neuron_gin_map = Network::compute_neurons_gin_indices_map(&genome_2);
-            other_neuron_gin_map = Network::compute_neurons_gin_indices_map(genome_1);
-        }
-
-        ref_gin_v.reverse();
-        // other_gin_v.reverse();
-
-
-        let mut slice: Vec<Node<f32>>;
-
-
-        for ref_neuron_gin in ref_gin_v {
-            let gin_already_sorted: Vec<usize> = genome_sorted
-                .iter()
-                .filter_map(|n| {
-                    if let Neuron { .. } = n.allele {
-                        Some(n.gin)
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-
-            if other_gin_v.contains(&ref_neuron_gin)
-                && !gin_already_sorted.contains(&ref_neuron_gin)
-            {
-                let neuron_idx: usize = *other_neuron_gin_map
-                    .get(&ref_neuron_gin)
-                    .expect("\n@sort_genome:\n\t>> Fail to lookup ref_neuron_gin.");
-
-                if gin_already_sorted.is_empty() {
-                    slice = other_genome[neuron_idx..].to_vec();
-                    genome_sorted.append(&mut slice);
-                } else {
-                    let end_idx: usize = *other_neuron_gin_map.get(&gin_already_sorted[0])
-                        .expect("\n@sort_genome:\n\t>> Fail to lookup ref_neuron_gin in a non empty sorted genome.");
-
-                    slice = other_genome[neuron_idx..end_idx].to_vec();
-                    slice.append(&mut genome_sorted);
-                    genome_sorted = slice;
-                }
-            }
-        }
-
-        other_specimen.ann.genome = genome_sorted;
-        assert!(other_specimen.ann.is_valid());
-
-        (ref_specimen.clone(), other_specimen)
+        let mut child = father.clone();
+        child.ann = Network::crossover(&father.ann, &mother.ann, father.fitness, mother.fitness);
+        child.fitness = f32::NAN;
+        child.accepted = None;
+        child
     }
 
 
@@ -411,7 +286,7 @@ impl Specimen<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cge::{Source, TopologyKey};
+    use crate::cge::{Allele, Node, Source, TopologyKey};
     use std::collections::BTreeSet;
 
     /// `Specimen::new(1, 1)` with every weight at 0.5, so an evaluation on input 1 dirties it.
@@ -593,6 +468,103 @@ mod tests {
                 assert!(s.fitness.is_nan());
                 assert!(s.accepted.is_none());
             }
+        }
+    }
+
+    /// The crossover fixture (1 input): N0[I0, N1[I0, N3[I0]], N2[I0, JR3, JF3]], where A's JR3
+    /// is gin 9 and B's is gin 13, and B also has N4[I0] under N0. A's genes all have w 0.1 and
+    /// sigma 0.11; B's have 0.2 and 0.22.
+    fn crossover_parents() -> (Specimen<f32>, Specimen<f32>) {
+        use crate::cge::genes::{i, jf, jr, n};
+        let shared = |jr_gin: usize, n0_inputs: i32| {
+            vec![
+                n(0, 1, n0_inputs, 0),
+                i(0, 2),
+                n(1, 3, 2, 1),
+                i(0, 4),
+                n(3, 7, 1, 2),
+                i(0, 8),
+                n(2, 5, 3, 1),
+                i(0, 6),
+                jr(3, jr_gin, 2),
+                jf(3, 10, 2),
+            ]
+        };
+        let parent = |mut genome: Vec<Node<f32>>, w: f32, sigma: f32| {
+            for node in genome.iter_mut() {
+                node.w = w;
+                node.sigma = sigma;
+            }
+            let mut s = Specimen::new(1, 1);
+            s.ann = Network::from_genome(genome, 1, 1);
+            assert!(s.ann.is_valid());
+            s
+        };
+        let a = parent(shared(9, 3), 0.1, 0.11);
+        let mut b_genome = shared(13, 4);
+        b_genome.extend(vec![n(4, 11, 1, 1), i(0, 12)]);
+        let b = parent(b_genome, 0.2, 0.22);
+        (a, b)
+    }
+
+    fn gins(s: &Specimen<f32>) -> BTreeSet<usize> {
+        s.ann.genome.iter().map(|n| n.gin).collect()
+    }
+
+    /// The gins of N2's direct inputs, and N2's iota.
+    fn n2_inputs(child: &Specimen<f32>) -> (BTreeSet<usize>, i32) {
+        let parsed = child.ann.parse().expect("child parses");
+        let n2 = parsed.iter().find(|n| n.id == 2).unwrap();
+        let inputs = n2.inputs.iter().map(|&(position, _)| child.ann.genome[position].gin).collect();
+        (inputs, child.ann.genome[n2.index].iota)
+    }
+
+    #[test]
+    fn first_is_fitter_truth_table() {
+        let nan = f32::NAN;
+        for &(f1, f2) in &[(1.0, 1.0), (1.0, nan), (nan, nan), (1.0, 0.5)] {
+            assert!(Network::first_is_fitter(f1, f2), "({}, {})", f1, f2);
+        }
+        for &(f1, f2) in &[(nan, 1.0), (0.5, 1.0)] {
+            assert!(!Network::first_is_fitter(f1, f2), "({}, {})", f1, f2);
+        }
+    }
+
+    #[test]
+    fn crossover_dedups_by_source_and_keeps_fitter_genes() {
+        let (mut a, mut b) = crossover_parents();
+        a.fitness = 1.0;
+        b.fitness = 1.0;
+        a.settle();
+        assert!(a.accepted.is_some());
+
+        let child = Specimen::crossover(&a, &b);
+
+        assert_eq!(n2_inputs(&child), ([6, 9, 10].iter().copied().collect(), -2));
+        let in_a = gins(&a);
+        for node in &child.ann.genome {
+            let expected = if in_a.contains(&node.gin) { (0.1, 0.11) } else { (0.2, 0.22) };
+            assert_eq!((node.w, node.sigma), expected, "gin {}", node.gin);
+        }
+        assert!(child.ann.genome.iter().any(|n| n.gin == 11) && child.ann.genome.iter().any(|n| n.gin == 12));
+        assert!(child.ann.is_valid());
+        assert!(child.fitness.is_nan());
+        assert!(child.accepted.is_none());
+    }
+
+    #[test]
+    fn crossover_takes_the_scored_parent_over_nan() {
+        let (mut a, mut b) = crossover_parents();
+        a.fitness = f32::NAN;
+        b.fitness = 1.0;
+        let in_b = gins(&b);
+        for child in &[Specimen::crossover(&a, &b), Specimen::crossover(&b, &a)] {
+            let jr3 = child.ann.genome.iter().find(|n| n.allele == Allele::JumpRecurrent { source_id: 3 }).unwrap();
+            assert_eq!((jr3.gin, jr3.w, jr3.sigma), (13, 0.2, 0.22));
+            for node in child.ann.genome.iter().filter(|n| in_b.contains(&n.gin)) {
+                assert_eq!((node.w, node.sigma), (0.2, 0.22), "gin {}", node.gin);
+            }
+            assert!(child.ann.is_valid());
         }
     }
 }

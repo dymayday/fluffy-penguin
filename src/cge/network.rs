@@ -629,6 +629,17 @@ impl Network<f32> {
     }
 
 
+    /// The spec's "fitter parent": a scored fitness beats NaN, a higher one beats a lower one,
+    /// and the first argument wins a tie or two NaNs.
+    pub(crate) fn first_is_fitter(fitness_1: f32, fitness_2: f32) -> bool {
+        if fitness_1.is_nan() {
+            fitness_2.is_nan()
+        } else {
+            fitness_2.is_nan() || fitness_1 >= fitness_2
+        }
+    }
+
+
     /// Third and last refactoring of the crossover operator !
     pub fn crossover(
         network_1: &Network<f32>,
@@ -641,6 +652,13 @@ impl Network<f32> {
         // 2° Starting from the end, build each new and updated input sub-network corresponding to
         // the merge of the common original sub-networks (and remove duplicate during the process).
         // 3° Update Neuron's iotas using the sub-networks of inputs from (1).
+
+        // From here on, `network_1` is the fitter parent.
+        let (network_1, network_2) = if Network::first_is_fitter(fitness_1, fitness_2) {
+            (network_1, network_2)
+        } else {
+            (network_2, network_1)
+        };
 
         let mut offspring = network_1.clone();
 
@@ -687,7 +705,7 @@ impl Network<f32> {
             Network::recombine_subnetworks(&n1_output_gin_vector, &gin_neuron_map, &isn_merged_btm);
 
         // Finally, we need to update each Node's weight in order to priorotize the fitest ones.
-        offspring.update_weights(&network_1.genome, &network_2.genome, fitness_1, fitness_2);
+        offspring.update_weights(&network_1.genome, &network_2.genome);
 
         offspring.update();
         offspring
@@ -814,24 +832,29 @@ impl Network<f32> {
     }
 
 
+    /// Merges one Neuron's direct inputs from both parents; `sub_net_1` is the fitter parent's.
+    /// Two inputs with the same gin or the same source are one edge: the fitter parent's is kept.
     fn merge_input_subnetworks<'a>(
         sub_net_1: &[&'a Node<f32>],
         sub_net_2: &[&'a Node<f32>],
     ) -> Vec<&'a Node<f32>> {
         // Fist we need to separate the inputs and neurons Node of each sub-network.
-        // So we gather all the I, JF and JR on one side and all the N in the other side.
+        // So we gather all the I, JF, JR and B on one side and all the N in the other side.
         let (sub_net_of_input_1, sub_net_of_neuron_1) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_1);
-        let (mut sub_net_of_input_2, mut sub_net_of_neuron_2) =
+        let (sub_net_of_input_2, mut sub_net_of_neuron_2) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_2);
 
-        // And we merge those two sub-networks of input Node into one.
         let mut sub_net_of_input_merged: Vec<&Node<f32>> = sub_net_of_input_1;
-        sub_net_of_input_merged.append(&mut sub_net_of_input_2);
-
-        // And then we remove the duplicates.
+        for node in sub_net_of_input_2 {
+            let is_new = sub_net_of_input_merged
+                .iter()
+                .all(|n| n.gin != node.gin && n.allele.source() != node.allele.source());
+            if is_new {
+                sub_net_of_input_merged.push(node);
+            }
+        }
         sub_net_of_input_merged.sort_by(|a, b| a.gin.cmp(&b.gin));
-        sub_net_of_input_merged.dedup_by(|a, b| a.gin.eq(&b.gin));
 
         // Next we need to focus on the Neuron Nodes.
         let mut sub_net_of_neuron_merged: Vec<&Node<f32>> = sub_net_of_neuron_1;
@@ -968,41 +991,18 @@ impl Network<f32> {
     }
 
 
-    /// Update the weights of each Node of the linear genome by choosing the fitest ones from their
-    /// parents.
-    fn update_weights(
-        &mut self,
-        genome_1: &[Node<f32>],
-        genome_2: &[Node<f32>],
-        fitness_1: f32,
-        fitness_2: f32,
-    ) {
-        let mut n1_gin_node_lookup_table: FnvHashMap<usize, &Node<f32>> = FnvHashMap::default();
-        let mut n2_gin_node_lookup_table: FnvHashMap<usize, &Node<f32>> = FnvHashMap::default();
-
-        // Build up some lookup table to find each Nodes.
-        for n in genome_1 {
-            n1_gin_node_lookup_table.insert(n.gin, n);
-        }
-        for n in genome_2 {
-            n2_gin_node_lookup_table.insert(n.gin, n);
-        }
-
-        for mut node in &mut self.genome {
-            let w1: f32 = match n1_gin_node_lookup_table.get(&node.gin) {
-                Some(n) => n.w,
-                None => n2_gin_node_lookup_table.get(&node.gin).unwrap().w,
-            };
-            let w2: f32 = match n2_gin_node_lookup_table.get(&node.gin) {
-                Some(n) => n.w,
-                None => n1_gin_node_lookup_table.get(&node.gin).unwrap().w,
-            };
-
-            if fitness_1 >= fitness_2 {
-                node.w = w1;
-            } else {
-                node.w = w2;
-            }
+    /// Takes every gene's weight and step size from the fitter parent (`genome_1`) when it has
+    /// that gin, otherwise from the other one.
+    fn update_weights(&mut self, genome_1: &[Node<f32>], genome_2: &[Node<f32>]) {
+        let fitter: FnvHashMap<usize, &Node<f32>> = genome_1.iter().map(|n| (n.gin, n)).collect();
+        let other: FnvHashMap<usize, &Node<f32>> = genome_2.iter().map(|n| (n.gin, n)).collect();
+        for node in &mut self.genome {
+            let parent = fitter
+                .get(&node.gin)
+                .or_else(|| other.get(&node.gin))
+                .expect("every gene of a child comes from a parent");
+            node.w = parent.w;
+            node.sigma = parent.sigma;
         }
     }
 
