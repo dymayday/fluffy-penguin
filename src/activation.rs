@@ -34,7 +34,7 @@ impl TransferFunctionTrait<f32> for f32 {
     /// https://arxiv.org/pdf/1710.09967.pdf
     fn isrlu(&self, alpha: f32) -> f32 {
         if *self < 0.0 {
-            *self / (1.0 + alpha * (*self * *self)).sqrt()
+            self.isru(alpha)
         } else {
             *self
         }
@@ -45,10 +45,19 @@ impl TransferFunctionTrait<f32> for f32 {
     /// (GRU) which are implemented with tanh and sigmoid activation functions. ISRU has less com-
     /// putational complexity but still has a similar curve to tanh and sigmoid.
     ///
-    /// The ISRU hyperparameter `α` (alpha) controls the value to which an ISRLU saturates for negative
-    /// inputs.
+    /// The ISRU hyperparameter `α` (alpha) controls the values ±1/√α to which an ISRU saturates.
     fn isru(&self, alpha: f32) -> f32 {
-        *self / (1.0 + alpha * (*self * *self)).sqrt()
+        // α = ±0 is the identity (and keeps 1/√-0 = -inf from flipping infinities).
+        if alpha == 0.0 {
+            return *self;
+        }
+        // In f64, `α·x²` can't overflow for any finite f32, so huge inputs saturate instead of
+        // collapsing to 0 or NaN. ±inf maps to the limit.
+        let (x, alpha) = (f64::from(*self), f64::from(alpha));
+        if x.is_infinite() {
+            return (x.signum() / alpha.sqrt()) as f32;
+        }
+        (x / (1.0 + alpha * x * x).sqrt()) as f32
     }
 
     /// Advantage of ReLu:
@@ -116,11 +125,7 @@ pub fn softplus(x: f32) -> f32 {
 ///
 /// https://arxiv.org/pdf/1710.09967.pdf
 pub fn isrlu(x: f32, alpha: f32) -> f32 {
-    if x < 0_f32 {
-        x / (1_f32 + alpha * (x * x)).sqrt()
-    } else {
-        x
-    }
+    x.isrlu(alpha)
 }
 
 
@@ -129,10 +134,9 @@ pub fn isrlu(x: f32, alpha: f32) -> f32 {
 /// (GRU) which are implemented with tanh and sigmoid activation functions. ISRU has less com-
 /// putational complexity but still has a similar curve to tanh and sigmoid.
 ///
-/// The ISRU hyperparameter `α` (alpha) controls the value to which an ISRLU saturates for negative
-/// inputs.
+/// The ISRU hyperparameter `α` (alpha) controls the values ±1/√α to which an ISRU saturates.
 pub fn isru(x: f32, alpha: f32) -> f32 {
-    x / (1_f32 + alpha * (x * x)).sqrt()
+    x.isru(alpha)
 }
 
 
