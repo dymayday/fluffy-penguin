@@ -98,7 +98,7 @@ impl Specimen<f32> {
         let nu: f32 = thread_rng().sample(StandardNormal) as f32;
 
 
-        for mut node in &mut self.ann.genome {
+        for node in &mut self.ann.genome {
             // Learning rate value of the current chromosome.
             let sigma: f32 = node.sigma;
 
@@ -566,5 +566,21 @@ mod tests {
             }
             assert!(child.ann.is_valid());
         }
+    }
+
+    #[test]
+    fn crossover_child_starts_with_a_clean_recurrent_state() {
+        let (mut a, mut b) = crossover_parents();
+        a.fitness = 1.0;
+        b.fitness = 0.5;
+        for parent in [&mut a, &mut b].iter_mut() {
+            parent.update_input(&[1.0]);
+            parent.evaluate();
+            assert!(parent.ann.genome.iter().any(|n| n.is_neuron() && n.value != 0.0), "parent not dirty");
+        }
+
+        let child = Specimen::crossover(&a, &b);
+
+        assert!(child.ann.genome.iter().filter(|n| n.is_neuron()).all(|n| n.value == 0.0));
     }
 }

@@ -234,18 +234,25 @@ impl Network<f32> {
                 }
             }
 
-            let mut candidate = self.clone();
-            candidate.genome = self
-                .genome
-                .iter()
-                .enumerate()
-                .filter(|&(k, _)| keep[k])
-                .map(|(k, node)| {
-                    let mut node = node.clone();
-                    node.iota += delta[k];
-                    node
-                })
-                .collect();
+            // Only the kept genes are copied; the lookup table is rebuilt if the candidate is kept.
+            let mut candidate = Network {
+                genome: self
+                    .genome
+                    .iter()
+                    .enumerate()
+                    .filter(|&(k, _)| keep[k])
+                    .map(|(k, node)| {
+                        let mut node = node.clone();
+                        node.iota += delta[k];
+                        node
+                    })
+                    .collect(),
+                input_map: self.input_map.clone(),
+                neuron_map: self.neuron_map.clone(),
+                neuron_indices_map: FnvHashMap::default(),
+                output_size: self.output_size,
+                alpha: self.alpha,
+            };
             if candidate.is_valid() {
                 candidate.update();
                 *self = candidate;

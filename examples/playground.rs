@@ -82,6 +82,11 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
         for _ in 0..parametric_mutation_size {
             gen += 1;
             pop.exploitation();
+            // Score every proposal, or the next exploitation() discards it.
+            for specimen in pop.species.iter_mut() {
+                specimen.ann.update_input(&input_vector);
+                specimen.fitness = specimen.evaluate()[0];
+            }
         }
 
         pop.evolve();

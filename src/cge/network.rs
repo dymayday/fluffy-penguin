@@ -706,6 +706,8 @@ impl Network<f32> {
 
         // Finally, we need to update each Node's weight in order to priorotize the fitest ones.
         offspring.update_weights(&network_1.genome, &network_2.genome);
+        // A new network has no previous outputs, whatever state its parents were in.
+        offspring.reset_state();
 
         offspring.update();
         offspring
