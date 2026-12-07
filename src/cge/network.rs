@@ -608,7 +608,8 @@ impl Network<f32> {
                                 let _ = forward_in_process.pop()?;
                             }
                             // now we can process it
-                            let value = node.w * neuron_value.isrlu(self.alpha);
+                            // `neuron_value` is already activated by the Neuron arm.
+                            let value = node.w * neuron_value;
                             neuron_input_stack.push(value);
                         }
                     }
