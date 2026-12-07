@@ -266,42 +266,98 @@ impl Network<f32> {
     /// Adds an Input, forward or recurrent connection with weight 0 to a random Neuron T.
     /// Returns the new gin.
     pub(crate) fn add_connection(&mut self, gin: usize) -> Option<usize> {
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Input,
+            Forward,
+            Recurrent,
+        }
+
         let parsed = self.parse()?;
-        let mut rng = thread_rng();
-        let mut candidates: Vec<(&ParsedNeuron, Vec<Vec<Allele>>)> = Vec::new();
+        let input_count = self.input_map.len();
+        let neuron_count = parsed.len();
+        let depth_by_id: FnvHashMap<usize, u16> = parsed.iter().map(|n| (n.id, n.depth)).collect();
+        // `parse()` sets roots to depth 0 and each child to parent.depth + 1, so max_depth < neuron_count.
+        let max_depth = parsed.iter().map(|n| n.depth as usize).max().unwrap_or(0);
+        let mut deeper_than = vec![0_usize; max_depth + 1];
+        for n in &parsed {
+            deeper_than[n.depth as usize] += 1;
+        }
+        let mut deeper = 0_usize;
+        for count in deeper_than.iter_mut().rev() {
+            let at_depth = *count;
+            *count = deeper;
+            deeper += at_depth;
+        }
+
+        let mut candidates: Vec<(&ParsedNeuron, [Kind; 3], usize)> = Vec::new();
         for target in &parsed {
-            let present: FnvHashSet<Source> = target.inputs.iter().map(|&(_, s)| s).collect();
-            let has = |source: Source| present.contains(&source);
-            let mut kinds: Vec<Vec<Allele>> = vec![(0..self.input_map.len())
-                .filter(|&label| !has(Source::Input(label)))
-                .map(|label| Input { label })
-                .collect()];
-            if target.depth.checked_add(1).is_some() {
-                // A forward source is deeper than its target, so forward paths stay acyclic.
-                kinds.push(
-                    parsed
-                        .iter()
-                        .filter(|s| s.depth > target.depth)
-                        .filter(|s| !has(Source::Neuron(s.id)) && !has(Source::Forward(s.id)))
-                        .map(|s| JumpForward { source_id: s.id })
-                        .collect(),
-                );
-                kinds.push(
-                    parsed
-                        .iter()
-                        .filter(|s| !has(Source::Recurrent(s.id)))
-                        .map(|s| JumpRecurrent { source_id: s.id })
-                        .collect(),
-                );
+            let can_jump = target.depth.checked_add(1).is_some();
+            let mut seen_inputs: FnvHashSet<usize> = FnvHashSet::default();
+            let mut blocked_jf: FnvHashSet<usize> = FnvHashSet::default();
+            let mut seen_jr: FnvHashSet<usize> = FnvHashSet::default();
+            for &(_, source) in &target.inputs {
+                match source {
+                    Source::Input(label) if label < input_count => {
+                        seen_inputs.insert(label);
+                    }
+                    Source::Neuron(id) | Source::Forward(id) if can_jump => {
+                        if depth_by_id.get(&id).map_or(false, |&d| d > target.depth) {
+                            blocked_jf.insert(id);
+                        }
+                    }
+                    Source::Recurrent(id) if can_jump => {
+                        if depth_by_id.contains_key(&id) {
+                            seen_jr.insert(id);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            kinds.retain(|kind| !kind.is_empty());
-            if !kinds.is_empty() {
-                candidates.push((target, kinds));
+            let mut kinds = [Kind::Input; 3];
+            let mut len = 0;
+            if seen_inputs.len() < input_count {
+                kinds[len] = Kind::Input;
+                len += 1;
+            }
+            if can_jump && blocked_jf.len() < deeper_than[target.depth as usize] {
+                kinds[len] = Kind::Forward;
+                len += 1;
+            }
+            if can_jump && seen_jr.len() < neuron_count {
+                kinds[len] = Kind::Recurrent;
+                len += 1;
+            }
+            if len > 0 {
+                candidates.push((target, kinds, len));
             }
         }
 
-        let (target, kinds) = candidates.choose(&mut rng)?;
-        let allele = kinds.choose(&mut rng)?.choose(&mut rng)?.clone();
+        let mut rng = thread_rng();
+        let &(target, kinds, len) = candidates.choose(&mut rng)?;
+        let kind = *kinds[..len].choose(&mut rng)?;
+        let present: FnvHashSet<Source> = target.inputs.iter().map(|&(_, s)| s).collect();
+        let sources: Vec<Allele> = match kind {
+            Kind::Input => (0..input_count)
+                .filter(|&label| !present.contains(&Source::Input(label)))
+                .map(|label| Input { label })
+                .collect(),
+            Kind::Forward => parsed
+                .iter()
+                .filter(|s| {
+                    s.depth > target.depth
+                        && !present.contains(&Source::Neuron(s.id))
+                        && !present.contains(&Source::Forward(s.id))
+                })
+                .map(|s| JumpForward { source_id: s.id })
+                .collect(),
+            Kind::Recurrent => parsed
+                .iter()
+                .filter(|s| !present.contains(&Source::Recurrent(s.id)))
+                .map(|s| JumpRecurrent { source_id: s.id })
+                .collect(),
+        };
+        let allele = sources.choose(&mut rng)?.clone();
         let depth = match allele {
             Input { .. } => INPUT_NODE_DEPTH_VALUE,
             _ => target.depth + 1,
@@ -635,5 +691,64 @@ mod tests {
 
         assert_eq!(child.genome.len(), 40_002);
         assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
+    }
+
+    #[test]
+    fn add_connection_scales_with_many_neurons() {
+        use std::time::{Duration, Instant};
+        // 1 output with 2,000 hidden children, 4 inputs: an O(M^2) scan over neurons takes seconds.
+        let hidden = 2_000_usize;
+        let mut gin = 1_usize;
+        let mut genome = Vec::with_capacity(1 + hidden * 2);
+        genome.push(n(0, gin, hidden as i32, 0));
+        gin += 1;
+        for id in 1..=hidden {
+            genome.push(n(id, gin, 1, 1));
+            gin += 1;
+            genome.push(i(0, gin));
+            gin += 1;
+        }
+        let mut network = net(genome, 4, 1);
+
+        let start = Instant::now();
+        for _ in 0..10 {
+            gin = network.add_connection(gin).expect("add_connection applies");
+        }
+        let elapsed = start.elapsed();
+
+        assert_eq!(network.genome.len(), 1 + hidden * 2 + 10);
+        assert!(network.is_valid());
+        assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+    }
+
+    #[test]
+    fn add_connection_handles_child_and_forward_from_same_neuron() {
+        // N0 already has N1, JF(1), I0, and JR(0..=2); N1 and N2 have all their Inputs and JRs.
+        // The only remaining valid connection in the entire network is JF(2) on N0.
+        let genome = vec![
+            n(0, 1, 6, 0),
+            i(0, 2),
+            jf(1, 7, 1),
+            jr(0, 8, 1),
+            jr(1, 9, 1),
+            jr(2, 10, 1),
+            n(1, 3, 5, 1),
+            i(0, 4),
+            jr(0, 11, 2),
+            jr(1, 12, 2),
+            jr(2, 13, 2),
+            n(2, 5, 4, 2),
+            i(0, 6),
+            jr(0, 14, 3),
+            jr(1, 15, 3),
+            jr(2, 16, 3),
+        ];
+        let mut network = net(genome, 1, 1);
+        assert!(network.is_valid());
+        assert_eq!(network.add_connection(16), Some(17));
+        assert!(network.is_valid());
+        assert!(network.genome.iter().any(|g| g.gin == 17 && g.allele == crate::cge::Allele::JumpForward { source_id: 2 }));
+        // Now every connection is saturated.
+        assert_eq!(network.add_connection(17), None);
     }
 }
