@@ -29,8 +29,8 @@ pub struct Network<T> {
     pub neuron_indices_map: FnvHashMap<usize, usize>,
     // The number of Output in this Network. It's a constant value as well.
     pub output_size: usize,
-    // The ISRLU hyperparameter `α` (alpha) controls the value to which an ISRLU
-    // saturates for negative inputs.
+    // The hyperparameter `α` (alpha): neuron outputs (ISRU) saturate at ±1/√α, and inputs (ISRLU)
+    // saturate at -1/√α for negative values.
     pub alpha: T,
 }
 
@@ -42,8 +42,8 @@ impl Network<f32> {
     }
 
 
-    /// Set the default ISRLU hyperparameter `α` (alpha) that controls the value to which an ISRLU
-    /// saturates for negative inputs.
+    /// Set the hyperparameter `α` (alpha): neuron outputs (ISRU) saturate at ±1/√α, and inputs
+    /// (ISRLU) saturate at -1/√α for negative values.
     /// See [TransferFunctionTrait] for more information on the subject.
     pub fn set_alpha(&mut self, alpha: f32) {
         self.alpha = alpha;
@@ -621,7 +621,9 @@ impl Network<f32> {
                     for _ in 0..input_len {
                         neuron_value += neuron_input_stack.pop()?;
                     }
-                    neuron_value = neuron_value.isrlu(self.alpha);
+                    // Bounded (ISRU, not ISRLU): an unbounded activation lets weighted paths
+                    // compound until f32 overflows.
+                    neuron_value = neuron_value.isru(self.alpha);
                     // stores it for jumping connection
                     neuron_id_to_value.insert(*id, neuron_value);
                     // store it as an input to the rest ro the genome

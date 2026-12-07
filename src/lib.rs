@@ -36,6 +36,36 @@ mod activation_tests {
     fn activation_test_sigmoids() {
         assert_eq!(0.731_058_6f32, activation::sigmoids(1.0f32));
     }
+
+
+    #[test]
+    /// ISRU saturates at ±1/√α on both sides, with no 0/NaN from `α·x²` overflowing.
+    fn activation_test_isru() {
+        let close = |got: f32, want: f32| (got - want).abs() <= want.abs() * 1e-5;
+        for &(x, alpha, want) in &[
+            (1e25_f32, 1.0_f32, 1.0_f32),
+            (-1e25, 1.0, -1.0),
+            (f32::INFINITY, 1.0, 1.0),
+            (f32::NEG_INFINITY, 1.0, -1.0),
+            (1e25, 4.0, 0.5),
+            (-1e25, 4.0, -0.5),
+            // α = 0 is the identity.
+            (1e25, 0.0, 1e25),
+            (-1e25, 0.0, -1e25),
+            // α·x² ≈ 1: 1e20 / √2.
+            (1e20, 1e-40, 7.071_068e19),
+        ] {
+            let got = activation::isru(x, alpha);
+            assert!(close(got, want), "isru({}, {}) = {}, want {}", x, alpha, got, want);
+        }
+        // α = ±0 is the identity, infinities included.
+        for &alpha in &[0.0_f32, -0.0] {
+            assert_eq!(activation::isru(f32::INFINITY, alpha), f32::INFINITY);
+            assert_eq!(activation::isru(f32::NEG_INFINITY, alpha), f32::NEG_INFINITY);
+        }
+        // ISRLU shares ISRU's negative branch.
+        assert!(close(activation::isrlu(-1e25, 1.0), -1.0));
+    }
 }
 
 
@@ -92,6 +122,8 @@ mod network {
     #[test]
     fn evaluation_ann_from_example() {
         let mut network = Network::build_from_example();
+        // The paper's example uses an identity transfer function: ISRU with α = 0 is the identity.
+        network.set_alpha(0.0);
         // test first pass
         assert_eq!(network.evaluate(), Some(vec![0.654_000_04f32]));
         // test second pass
@@ -227,9 +259,9 @@ mod network {
 
     #[test]
     /// A JumpForward must carry its source neuron's output activated once, like a direct
-    /// connection. A negative pre-activation sum is needed: ISRLU is identity for x >= 0.
+    /// connection.
     fn evaluation_jump_forward_negative_activates_once() {
-        use crate::activation::isrlu;
+        use crate::activation::TransferFunctionTrait;
         // N0[ N1[ I0 ], JF1 ]: N1 reaches N0 both directly and through JF1.
         let genome: Vec<Node<f32>> = vec![
             Node::new(Neuron { id: 0 }, 1, 1.0, -1, 0),
@@ -245,8 +277,35 @@ mod network {
             output_size: 1,
             alpha: 1.0,
         };
-        let n1 = isrlu(-2.0, 1.0);
-        assert_eq!(net.evaluate(), Some(vec![isrlu(n1 + n1, 1.0)]));
+        let n1 = (-2.0_f32).isru(1.0);
+        assert_eq!(net.evaluate(), Some(vec![(n1 + n1).isru(1.0)]));
+    }
+
+    #[test]
+    /// Neuron outputs must stay bounded, otherwise weighted paths compound until f32 overflows.
+    /// N0[ I0, JR0 ] with every weight at the parametric-mutation cap (10) is a positive
+    /// self-loop with a gain of 10 per evaluation. 1e25 also makes the neuron's sum overflow `x * x`.
+    fn evaluation_stays_bounded_with_positive_feedback() {
+        for &input in &[1.0_f32, 1e25] {
+            let genome: Vec<Node<f32>> = vec![
+                Node::new(Neuron { id: 0 }, 1, 10.0, -1, 0),
+                Node::new(Input { label: 0 }, 2, 10.0, 1, 999),
+                Node::new(JumpRecurrent { source_id: 0 }, 3, 10.0, 1, 1),
+            ];
+            let mut net = Network {
+                genome,
+                input_map: vec![input],
+                neuron_map: vec![0.],
+                neuron_indices_map: FnvHashMap::default(),
+                output_size: 1,
+                alpha: 1.0,
+            };
+            for step in 0..100 {
+                let out = net.evaluate().unwrap()[0];
+                // Saturated neuron (~1) times its weight (10).
+                assert!(out > 9.9 && out <= 10.0, "input {} step {}: out = {}", input, step, out);
+            }
+        }
     }
 }
 
