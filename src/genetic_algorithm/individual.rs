@@ -5,6 +5,9 @@ use rand::{seq::SliceRandom, thread_rng, Rng};
 use std::process;
 
 pub const LEARNING_RATE_THRESHOLD: f32 = 0.0001;
+/// The largest step size. Weights stay within [-10, 10], so a wider step is never useful, and an
+/// unbounded one can overflow to infinity and freeze its weight for good.
+const MAX_SIGMA: f32 = 20.0;
 
 
 /// A Specimen regroups all the attributes needed by the genetic algorithm of an individual.
@@ -106,15 +109,12 @@ impl Specimen<f32> {
             let nu_i: f32 = rng.sample(StandardNormal) as f32;
             let weight_nu: f32 = rng.sample(StandardNormal) as f32;
 
-            // Compute the learning rate mutated value.
-            let mut sigma_p: f32 = sigma * (tau_p * nu + tau * nu_i).exp();
-
-            // Since standard deviations very close to zero are unwanted (they will have on average
-            // a negligible effect), the following boundary rule is used to force step
-            // sizes to be no smaller than a pre-defined threshold.
-            if sigma_p < LEARNING_RATE_THRESHOLD {
-                sigma_p = LEARNING_RATE_THRESHOLD;
-            }
+            // Compute the learning rate mutated value. Step sizes very close to zero have a
+            // negligible effect, so they are kept above a threshold; they are also kept below
+            // MAX_SIGMA, so they can't overflow.
+            let sigma_p: f32 = (sigma * (tau_p * nu + tau * nu_i).exp())
+                .max(LEARNING_RATE_THRESHOLD)
+                .min(MAX_SIGMA);
 
             // Compute a new mutated connection weight.
             let w_p: f32 = node.w + sigma_p * weight_nu;
@@ -196,6 +196,11 @@ impl Specimen<f32> {
 
     /// Returns the offspring of two Specimens: the union of their structures, with the fitter
     /// parent's genes on conflicts. The child is unscored.
+    ///
+    /// # Panics
+    ///
+    /// Like `Network::crossover`: if a parent's genome doesn't parse, or if the parents' outputs
+    /// differ.
     pub fn crossover(father: &Specimen<f32>, mother: &Specimen<f32>) -> Specimen<f32> {
         Specimen {
             input_size: father.input_size,
@@ -362,6 +367,22 @@ mod tests {
     }
 
     #[test]
+    fn parametric_mutation_keeps_sigma_finite() {
+        let mut s = specimen();
+        for node in s.ann.genome.iter_mut() {
+            node.sigma = f32::MAX;
+            node.w = 0.25;
+        }
+        let mut moved = false;
+        for _ in 0..1000 {
+            s.parametric_mutation();
+            assert!(s.ann.genome.iter().all(|n| n.sigma.is_finite()), "sigma overflowed");
+            moved |= s.ann.genome.iter().any(|n| n.w != 0.25);
+        }
+        assert!(moved, "the weights never moved");
+    }
+
+    #[test]
     fn parametric_mutation_unscores() {
         let mut s = specimen();
         s.fitness = 1.0;
@@ -378,15 +399,20 @@ mod tests {
         // E[Δw] to ~+0.67 * sigma (+0.067 here).
         let mut s = Specimen::new(2, 1);
         let trials = 40_000_usize;
-        let mut sum = 0.0_f64;
+        let (mut sum, mut up, mut down) = (0.0_f64, 0_usize, 0_usize);
         for _ in 0..trials {
             s.ann.genome[0].w = 0.0;
             s.ann.genome[0].sigma = 0.1;
             s.parametric_mutation();
-            sum += f64::from(s.ann.genome[0].w);
+            let step = s.ann.genome[0].w;
+            sum += f64::from(step);
+            up += (step > 0.0) as usize;
+            down += (step < 0.0) as usize;
         }
         let mean = sum / trials as f64;
         assert!(mean.abs() < 0.01, "expected mean weight step ~0, got {}", mean);
+        // A zero mean must come from real moves both ways, not from frozen weights.
+        assert!(up > trials / 3 && down > trials / 3, "{} steps up, {} down", up, down);
     }
 
     #[test]

@@ -733,9 +733,8 @@ mod tests {
 
     #[test]
     fn weight_tuning_improves_best_fitness() {
-        // Two-point target [(1.0 -> 2.0), (0.5 -> 1.5)]. Initial weights are in [-1, 1] and new
-        // structure starts at weight 0, so without weight tuning |out(1.0)| <= isru(1.0) < 0.71
-        // and |out(0.5)| <= isru(0.5) < 0.45, giving fitness <= -1.39.
+        // Two-point target [(1.0 -> 2.0), (0.5 -> 1.5)]. No evolve(): the topology stays fixed, so
+        // only weight tuning can improve the best accepted fitness.
         let points = [(1.0_f32, 2.0_f32), (0.5, 1.5)];
         let score = |s: &mut Specimen<f32>| {
             let mut copy = s.clone();
@@ -750,27 +749,32 @@ mod tests {
             -mse
         };
         let mut population = pop(10, 1, 1);
-        let k = 3_usize;
-        let generations = 40_usize;
-        let mut gen1_best = None;
-        for cycle in 1..=generations * k {
+        let best = |population: &Population<f32>| {
+            population.species.iter().map(|s| s.fitness).fold(f32::NEG_INFINITY, f32::max)
+        };
+        let keys: Vec<_> = population.species.iter().map(|s| s.ann.topology_key()).collect();
+
+        // The first scores are the initial weights' (no proposal without an accepted state).
+        population.exploitation();
+        for s in population.species.iter_mut() {
+            s.fitness = score(s);
+        }
+        let first_best = best(&population);
+        for _ in 0..100 {
             population.exploitation();
             for s in population.species.iter_mut() {
                 s.fitness = score(s);
             }
-            if cycle % k == 0 {
-                population.evolve();
-                if gen1_best.is_none() {
-                    gen1_best = Some(population.species[0].fitness);
-                }
-            }
         }
-        let gen1_best = gen1_best.unwrap();
-        let final_best = population.species[0].fitness;
+        // Settle the last tries, so every fitness is an accepted one.
+        population.species.iter_mut().for_each(|s| s.settle());
+
+        assert_eq!(population.species.iter().map(|s| s.ann.topology_key()).collect::<Vec<_>>(), keys);
+        let final_best = best(&population);
         assert!(
-            final_best > gen1_best,
-            "expected strict improvement over generation 1: gen1={} final={}",
-            gen1_best,
+            final_best > first_best,
+            "expected weight tuning to improve the best fitness: first={} final={}",
+            first_best,
             final_best
         );
     }
