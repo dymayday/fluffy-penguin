@@ -631,48 +631,6 @@ impl Network<f32> {
     }
 
 
-    /// Returns if a Network is considered valid.
-    pub fn is_valid(&mut self) -> bool {
-        let inputs: Vec<f32> = vec![1.0; self.input_map.len()];
-
-        self.update();
-
-        let iota_sum: i32 = self
-            .genome
-            .iter()
-            .map(|n| n.iota)
-            .collect::<Vec<i32>>()
-            .iter()
-            .sum();
-        if self.output_size as i32 != iota_sum {
-            println!(
-                "\n>> iota_sum {} != {} self.output_size",
-                iota_sum, self.output_size
-            );
-            println!("Test subject :");
-            Network::pretty_print(&self.genome);
-            // panic!("iota_sum {} != {} self.output_size", iota_sum, self.output_size);
-            return false;
-        }
-
-        self.update_input(&inputs);
-        let output: Vec<f32> = self.evaluate().unwrap_or_default();
-        // let output: Vec<f32> = self.evaluate().unwrap_or(return false);
-        // let output: Vec<f32> = self.evaluate().unwrap();
-
-        if output.len() != self.output_size {
-            println!(
-                "output.len() {} != {} self.output_size",
-                output.len(),
-                self.output_size
-            );
-            return false;
-        }
-
-        true
-    }
-
-
     /// Returns the sub-network corresponding to JumpForward Node to be evaluated as slice of a
     /// Network.
     pub fn build_jf_slice(

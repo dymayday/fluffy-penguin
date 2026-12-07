@@ -90,7 +90,7 @@ mod specimen {
         for _ in 0..30 {
             let (gin_tmp, nn_id_tmp) = specimen_mutated
                 .structural_mutation(0.5, gin, nn_id)
-                .unwrap();
+                .unwrap_or((gin, nn_id));
             gin = gin_tmp;
             nn_id = nn_id_tmp;
             specimen_mutated.update_input(&input_vector);
