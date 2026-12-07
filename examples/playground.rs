@@ -34,7 +34,6 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
     println!("@_dev_population:");
 
     let population_size: usize = 10;
-    let mutation_probability: f32 = 0.1;
 
     // let input_size: usize = 5;
     // let output_size: usize = 3;
@@ -51,8 +50,7 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
     // );
 
     let input_vector: Vec<f32> = vec![1.0; 2];
-    let mut pop: Population<f32> =
-        Population::new_from_example(population_size, mutation_probability);
+    let mut pop: Population<f32> = Population::new_from_example(population_size);
 
     let mut gen: u32 = 0;
     for _ in 0..structural_mutation_size {
@@ -70,8 +68,11 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
                 Network::pretty_print(&specimen.ann.genome);
             }
             specimen.ann.update_input(&input_vector);
-            println!("Out: {:?}", specimen.evaluate());
+            let output = specimen.evaluate();
+            println!("Out: {:?}", output);
             println!("");
+            // evolve() only ranks scored specimens.
+            specimen.fitness = output[0];
         }
 
         if visualize {
@@ -83,7 +84,7 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
             pop.exploitation();
         }
 
-        pop.exploration();
+        pop.evolve();
         gen += 1;
     }
 }
@@ -255,18 +256,14 @@ fn _test_population_crossover(
     use fluffy_penguin::cge::Allele;
     println!();
 
-    let population_size: usize = 2;
+    // With 2 specimens, evolve() keeps a single seed and crossover never runs.
+    let population_size: usize = 4;
     let input_size: usize = 2;
     let output_size: usize = 1;
-    let mutation_probability: f32 = 0.5;
 
     loop {
-        let mut population: Population<f32> = Population::new(
-            population_size,
-            input_size,
-            output_size,
-            mutation_probability,
-        );
+        let mut population: Population<f32> =
+            Population::new(population_size, input_size, output_size);
 
         println!("{:#^240}", "");
         println!("{:#^240}", "    Init population:    ");
@@ -287,7 +284,10 @@ fn _test_population_crossover(
         let structural_mutation_size: usize = 20;
 
         for smi in 0..structural_mutation_size {
-            population.exploration();
+            // evolve() only ranks scored specimens.
+            for specimen in population.species.iter_mut() {
+                specimen.fitness = 0.0;
+            }
 
             println!("~~~~~~~~~~~~ After Structural Mutation:");
             for (i, specimen) in population.species.iter().enumerate() {
@@ -347,8 +347,6 @@ fn _test_population_selection(
     let population_size: usize = 8;
     let input_size: usize = 8;
     let output_size: usize = 9;
-    let mutation_probability: f32 = 0.5;
-
     let mutation_size: usize = 800;
     let cycle_per_structure = 100;
     let cycle_stop: usize = 1;
@@ -361,14 +359,8 @@ fn _test_population_selection(
     let mut loop_counter: usize = 0;
     for _ in 0..cycle_stop {
         let mut file_to_remove: Vec<String> = Vec::with_capacity(population_size);
-        let mut population: Population<f32> = Population::new(
-            population_size,
-            input_size,
-            output_size,
-            mutation_probability,
-        )
-        .with_s_rank(2.0);
-        // population = population.with_s_rank(2.0);
+        let mut population: Population<f32> =
+            Population::new(population_size, input_size, output_size);
 
         for _smi in 0..mutation_size {
             loop_counter += 1;
@@ -395,18 +387,15 @@ fn _test_population_selection(
                 // }
             }
 
-            if _smi % cycle_per_structure == 0 {
-                // || true {
-                population.exploration();
-                population.render("tmp/", print_jumper, print_weights);
-            } else {
-                population.exploitation();
-            }
-            // Score after mutating: both calls leave the fitness unscored (NaN).
+            population.exploitation();
+            // Score after exploitation(), which leaves the fitness unscored (NaN).
             for specimen in population.species.iter_mut() {
                 specimen.fitness = thread_rng().gen_range(0_i32, 101_i32) as f32;
             }
-            population.evolve();
+            if _smi % cycle_per_structure == 0 {
+                population.evolve();
+                population.render("tmp/", print_jumper, print_weights);
+            }
         }
 
         if export && false {

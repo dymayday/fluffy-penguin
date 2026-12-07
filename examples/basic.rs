@@ -4,18 +4,8 @@ use fluffy_penguin::genetic_algorithm::individual::Specimen;
 use fluffy_penguin::genetic_algorithm::Population;
 use rayon::prelude::*;
 
-fn init_population(
-    population_size: usize,
-    input_size: usize,
-    output_size: usize,
-    mutation_probability: f32,
-) -> Population<f32> {
-    Population::new(
-        population_size,
-        input_size,
-        output_size,
-        mutation_probability,
-    )
+fn init_population(population_size: usize, input_size: usize, output_size: usize) -> Population<f32> {
+    Population::new(population_size, input_size, output_size)
 }
 
 /// returns the indices of the `n` minimum values
@@ -119,12 +109,9 @@ fn _basic() {
         population_size, // size of population
         2,               // nb of input node in each ANN
         1,               // nb of output node in each ANN
-        0.1,             // mutation probability
     );
 
     /* EVOLUTION */
-    let mut generation_counter: i64 = 0;
-    let cycle_per_structure = 500;
     loop {
         /* SELECTION */
         // Evalute each specimen against test data and then compute the fitness
@@ -154,17 +141,11 @@ fn _basic() {
 
         /* MUTATION */
         // ann mutation
-        if generation_counter % cycle_per_structure == 0 {
-            for specimen in population.species.iter_mut() {
-                specimen.parametric_mutation();
-            }
-        } else {
-            // population.exploration();
-            population.exploitation();
-        };
+        for specimen in population.species.iter_mut() {
+            specimen.parametric_mutation();
+        }
 
         println!("{:?}", scores);
-        generation_counter += 1;
     }
 }
 
@@ -182,11 +163,8 @@ fn test_exploitation_correctness_on_basic_equation() {
         population_size, // size of population
         2,               // nb of input node in each ANN
         1,               // nb of output node in each ANN
-        0.15,            // mutation probability
     );
-    population
-        .set_s_rank(2.0)
-        .set_lambda((population_size / 2) as usize);
+    population.set_lambda((population_size / 2) as usize);
 
     /* EVOLUTION */
     let mut generation_counter: i64 = 0;
@@ -195,12 +173,8 @@ fn test_exploitation_correctness_on_basic_equation() {
 
 
     for cycle in 0..cycle_stop {
-        // Lookup for some better weights.
-        if generation_counter % cycle_per_structure == 0 {
-            population.exploration();
-        } else {
-            population.exploitation();
-        }
+        // Try new weights.
+        population.exploitation();
 
         generation_counter += 1;
 
@@ -227,7 +201,7 @@ fn test_exploitation_correctness_on_basic_equation() {
         // Selection phase.
         // Skip last useless evolution because it resets the fitness of all
         // the specimens in the population and messes up with the export laster on.
-        if cycle + 1 < cycle_stop {
+        if cycle + 1 < cycle_stop && generation_counter % cycle_per_structure == 0 {
             population.evolve();
         }
 

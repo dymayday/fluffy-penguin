@@ -149,26 +149,13 @@ fn train_model(md: &MnistDataset) {
     let population_size: usize = 32;
     let input_size: usize = ROWS * COLS;
     let output_size: usize = 10;
-    let mutation_probability: f32 = 0.05;
 
     let mut generation_counter: usize = 0;
     let cycle_per_structure: usize = 250;
     let cycle_stop: usize = 1_000_000;
 
-    let mut population: Population<f32> = Population::new(
-        population_size,
-        input_size,
-        output_size,
-        mutation_probability,
-    );
-
-    // 'S Rank' value should be between 1.5 and 2.0
-    // Here we set it to 2.0, meaning a lower chance for the worst individuals in the population
-    // to get a chance to participate in the crossover (reprodiction) process.
-    population.set_s_rank(2.0);
-
-    // We trigger a first structural mutation for a better population mixing.
-    population.exploration();
+    let mut population: Population<f32> =
+        Population::new(population_size, input_size, output_size);
 
     // Prints the header of our scoring implementation
     println!(
@@ -179,6 +166,9 @@ fn train_model(md: &MnistDataset) {
 
     for _ in 0..cycle_stop {
         generation_counter += 1;
+
+        // Try new weights.
+        population.exploitation();
 
         let scores: Vec<f32> = population
             .species
@@ -192,14 +182,9 @@ fn train_model(md: &MnistDataset) {
             population.species[i].fitness = scores[i];
         }
 
-        // Selection phase.
-        population.evolve();
-
-        // Lookup for some better weights.
+        // Structure step.
         if generation_counter % cycle_per_structure == 0 {
-            population.exploration();
-        } else {
-            population.exploitation();
+            population.evolve();
         }
 
 
