@@ -224,6 +224,30 @@ mod network {
         let output = net.evaluate().unwrap();
         assert_eq!(output.len(), 1)
     }
+
+    #[test]
+    /// A JumpForward must carry its source neuron's output activated once, like a direct
+    /// connection. A negative pre-activation sum is needed: ISRLU is identity for x >= 0.
+    fn evaluation_jump_forward_negative_activates_once() {
+        use crate::activation::isrlu;
+        // N0[ N1[ I0 ], JF1 ]: N1 reaches N0 both directly and through JF1.
+        let genome: Vec<Node<f32>> = vec![
+            Node::new(Neuron { id: 0 }, 1, 1.0, -1, 0),
+            Node::new(Neuron { id: 1 }, 2, 1.0, 0, 1),
+            Node::new(Input { label: 0 }, 3, -2.0, 1, 999),
+            Node::new(JumpForward { source_id: 1 }, 4, 1.0, 1, 1),
+        ];
+        let mut net = Network {
+            genome,
+            input_map: vec![1.],
+            neuron_map: vec![0., 0.],
+            neuron_indices_map: FnvHashMap::default(),
+            output_size: 1,
+            alpha: 1.0,
+        };
+        let n1 = isrlu(-2.0, 1.0);
+        assert_eq!(net.evaluate(), Some(vec![isrlu(n1 + n1, 1.0)]));
+    }
 }
 
 
