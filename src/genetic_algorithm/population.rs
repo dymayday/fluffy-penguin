@@ -157,10 +157,11 @@ impl Population<f32> {
             .collect();
         let mut structures: HashSet<TopologyKey> = seeds.iter().map(|s| s.ann.topology_key()).collect();
         let mut children: Vec<Specimen<f32>> = Vec::with_capacity(size - seeds.len());
+        let max_tries = self.child_try_limit(seeds.len());
         while seeds.len() + children.len() < size {
             let mut child = self.make_child(&seeds, self.crossover_rate);
             let mut key = child.ann.topology_key();
-            for attempt in 1..2 * CHILD_TRIES {
+            for attempt in 1..max_tries {
                 if !structures.contains(&key) {
                     break;
                 }
@@ -217,6 +218,17 @@ impl Population<f32> {
             Some(child)
         } else {
             None
+        }
+    }
+
+
+    /// Maximum attempts to draw a non-duplicate child. The extra mutation-only phase only runs
+    /// when crossover can actually happen (`crossover_rate > 0` and at least two seeds).
+    fn child_try_limit(&self, seed_count: usize) -> usize {
+        if self.crossover_rate > 0.0 && seed_count >= 2 {
+            2 * CHILD_TRIES
+        } else {
+            CHILD_TRIES
         }
     }
 
@@ -761,5 +773,20 @@ mod tests {
             gen1_best,
             final_best
         );
+    }
+
+    #[test]
+    fn child_try_limit_only_doubles_when_crossover_can_run() {
+        let mut p = pop(4, 1, 1);
+        p.set_crossover_rate(0.0);
+        assert_eq!(p.child_try_limit(1), CHILD_TRIES);
+        assert_eq!(p.child_try_limit(2), CHILD_TRIES);
+
+        p.set_crossover_rate(0.5);
+        assert_eq!(p.child_try_limit(1), CHILD_TRIES);
+        assert_eq!(p.child_try_limit(2), 2 * CHILD_TRIES);
+
+        p.set_crossover_rate(1.0);
+        assert_eq!(p.child_try_limit(3), 2 * CHILD_TRIES);
     }
 }
