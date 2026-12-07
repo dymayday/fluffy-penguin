@@ -718,4 +718,48 @@ mod tests {
         let child = population.species[2].ann.topology_key();
         assert!(!keys.contains(&child), "the only child duplicates a seed");
     }
+
+    #[test]
+    fn weight_tuning_improves_best_fitness() {
+        // Two-point target [(1.0 -> 2.0), (0.5 -> 1.5)]. Initial weights are in [-1, 1] and new
+        // structure starts at weight 0, so without weight tuning |out(1.0)| <= isru(1.0) < 0.71
+        // and |out(0.5)| <= isru(0.5) < 0.45, giving fitness <= -1.39.
+        let points = [(1.0_f32, 2.0_f32), (0.5, 1.5)];
+        let score = |s: &mut Specimen<f32>| {
+            let mut copy = s.clone();
+            let mse: f32 = points
+                .iter()
+                .map(|&(x, y)| {
+                    copy.update_input(&[x]);
+                    (copy.evaluate()[0] - y).powi(2)
+                })
+                .sum::<f32>()
+                / points.len() as f32;
+            -mse
+        };
+        let mut population = pop(10, 1, 1);
+        let k = 3_usize;
+        let generations = 40_usize;
+        let mut gen1_best = None;
+        for cycle in 1..=generations * k {
+            population.exploitation();
+            for s in population.species.iter_mut() {
+                s.fitness = score(s);
+            }
+            if cycle % k == 0 {
+                population.evolve();
+                if gen1_best.is_none() {
+                    gen1_best = Some(population.species[0].fitness);
+                }
+            }
+        }
+        let gen1_best = gen1_best.unwrap();
+        let final_best = population.species[0].fitness;
+        assert!(
+            final_best > gen1_best,
+            "expected strict improvement over generation 1: gen1={} final={}",
+            gen1_best,
+            final_best
+        );
+    }
 }

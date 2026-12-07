@@ -152,7 +152,8 @@ fn _basic() {
 
 /// Fits `model_to_fit` with EANT2: weight tuning every cycle, a structure step every
 /// `cycle_per_structure` cycles. After each structure step, logs the best accepted specimen, the
-/// genome sizes and the timings. Exits with status 1 if the best accepted fitness ever decreases.
+/// genome sizes and the timings. Exits with status 1 if the best accepted fitness ever decreases
+/// or fails to improve over generation 1.
 fn test_exploitation_correctness_on_basic_equation() {
     use std::time::{Duration, Instant};
 
@@ -163,6 +164,7 @@ fn test_exploitation_correctness_on_basic_equation() {
     let generations: usize = 200;
     let mut population = init_population(population_size, 2, 1);
 
+    let mut first_best: Option<f32> = None;
     let mut prev_best = f32::NEG_INFINITY;
     let mut score_time = Duration::default();
     for cycle in 1..=generations * cycle_per_structure {
@@ -212,6 +214,9 @@ fn test_exploitation_correctness_on_basic_equation() {
                 us_per_evolve,
             );
 
+            if first_best.is_none() {
+                first_best = Some(best.fitness);
+            }
             if !best.fitness.is_finite() || best.fitness < prev_best {
                 eprintln!(
                     "gate failed at gen {}: best fitness {} after {}",
@@ -223,8 +228,18 @@ fn test_exploitation_correctness_on_basic_equation() {
         }
     }
 
+    let final_error = -population.species[0].fitness;
     // 100 x MSE of the best accepted specimen.
-    println!("final best_error {:.6}", -population.species[0].fitness);
+    println!("final best_error {:.6}", final_error);
+
+    let first_error = -first_best.expect("at least one generation ran");
+    if !(final_error < first_error) {
+        eprintln!(
+            "gate failed: final best_error {:.6} did not improve over gen 1 {:.6}",
+            final_error, first_error
+        );
+        std::process::exit(1);
+    }
 
     if export {
         println!("Exporting viusalisation...");
