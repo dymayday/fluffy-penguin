@@ -16,12 +16,16 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - name: Check all targets
         run: cargo check --all-targets
+      - name: Lint all targets with clippy
+        run: cargo clippy --all-targets -- -D warnings
       - name: Run tests
         run: cargo test
       - name: Build documentation
-        run: cargo doc --no-deps
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps
 
   msrv:
     runs-on: ubuntu-latest
