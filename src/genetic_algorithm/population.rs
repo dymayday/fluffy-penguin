@@ -683,6 +683,49 @@ mod tests {
     }
 
     #[test]
+    fn every_cycle_evolve_prunes_within_bound() {
+        // One seed and one child per generation. Scored by genome length only, so the 3-gene leader
+        // N0[I0, I1] keeps the lead, fires TolFun once fresh, and its 2-gene stop-time probe scores
+        // inside the 0.1% band.
+        let score = |s: &Specimen<f32>| match s.ann.genome.len() {
+            3 => -3.0,
+            2 => -3.0015,
+            _ => -10.0,
+        };
+        let mut population = pop(2, 2, 1);
+        let mut prev: Option<f32> = None;
+        let mut accepted = false;
+        for cycle in 0..2_000 {
+            population.exploitation();
+            let leader = &population.species[0];
+            let probing = leader.awaiting == Some(Awaiting::PruneProbe)
+                && matches!(&leader.phase, Phase::Tuning { tuner, .. } if tuner.stop == Some(TuningStop::TolFun));
+            for s in population.species.iter_mut().filter(|s| !s.is_tuned()) {
+                s.fitness = score(s);
+            }
+            // evolve()'s own settle records every pending score, the probe's included.
+            population.evolve();
+            let leader = &population.species[0];
+            if probing {
+                let report = format!("cycle {}: {:?} {:?}", cycle, leader.ann.genome, leader.best);
+                assert_eq!((leader.ann.genome.len(), leader.fitness, leader.awaiting), (2, -3.0015, None), "{}", report);
+                assert!(matches!(&leader.best, Some((w, f)) if w.len() == 2 && *f == -3.0015), "{}", report);
+                assert!(matches!(&leader.phase, Phase::Tuning { tuner, .. } if tuner.n == 2), "{}", report);
+                let (prev, now) = (f64::from(prev.expect("a generation before the probe")), f64::from(leader.fitness));
+                assert!(now >= prev - 0.001 * prev.abs(), "{}: {} -> {}", report, prev, now);
+                // Later leaders (3-gene children of the pruned seed) would prune again, by design.
+                accepted = true;
+                break;
+            }
+            if let Some(prev) = prev {
+                assert!(leader.fitness >= prev, "cycle {}: the leader went from {} to {}", cycle, prev, leader.fitness);
+            }
+            prev = Some(leader.fitness);
+        }
+        assert!(accepted, "no stop-time probe was handed out and accepted within 2,000 cycles");
+    }
+
+    #[test]
     fn evolve_without_scoring_keeps_accepted_weights() {
         let mut population = pop(6, 2, 1);
         score_all(&mut population, 1.0);
