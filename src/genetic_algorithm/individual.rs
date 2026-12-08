@@ -1639,13 +1639,72 @@ mod tests {
         }
     }
 
+    /// Five successive outputs on fixed inputs, from the network's current state.
+    fn outputs(network: &Network<f32>) -> Vec<Vec<f32>> {
+        let mut network = network.clone();
+        network.update_input(&[0.3, -0.7]);
+        (0..5).map(|_| network.evaluate().expect("valid")).collect()
+    }
+
+    #[test]
+    fn accepted_hidden_subtree_prune_continues() {
+        // The jumper fixture, probed deterministically: between steps, the tuner's mean for hidden neuron
+        // N1 (gene 3) is set to 0, so |s| = 0 there and N1 is the candidate. Its sub-genome
+        // N1[I1, JR(2), JR(1)] (genes 3..7) goes with it.
+        let len_score = |s: &mut Specimen<f32>| match s.ann.genome.len() {
+            13 => -3.0,
+            9 => -3.0015,
+            _ => -10.0,
+        };
+        let mut s = Specimen::new(2, 1);
+        s.ann = pruning_fixture();
+        let mut rng = StdRng::seed_from_u64(51);
+        at_boundary(&mut s, &mut rng, len_score, |t| t.prune_due = true);
+        s.fitness = len_score(&mut s);
+        s.settle(CAP);
+        assert!(!s.is_tuned(), "precondition: the due attempt is deferred to the next exploit");
+        tuner(&mut s).mean[3] = 0.0;
+        let mean: Vec<f32> = tuner(&mut s).mean.iter().map(|&v| v as f32).collect();
+
+        s.exploit_with(CAP, &mut rng);
+
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe));
+        match &s.phase {
+            Phase::Tuning { pending: Some(pending), .. } => assert_eq!(pending.removed, 3..7),
+            phase => panic!("no pending attempt: {:?}", phase),
+        }
+        assert_eq!(s.ann.genome.len(), 9);
+        assert!(s.ann.is_valid());
+        let mut zeroed = pruning_fixture();
+        for (node, &w) in zeroed.genome.iter_mut().zip(&mean) {
+            node.w = w;
+        }
+        assert_eq!(outputs(&s.ann), outputs(&zeroed), "the probe computes the unpruned network with N1 at weight 0");
+
+        s.fitness = len_score(&mut s);
+        s.exploit_with(CAP, &mut rng);
+
+        assert_eq!(s.best.as_ref().map(|(w, f)| (w.len(), *f)), Some((9, -3.0015)));
+        assert_eq!(tuner(&mut s).n, 9);
+        assert_eq!(s.awaiting, Some(Awaiting::Candidate(0)));
+        assert_eq!(weights(&s).len(), 9);
+        assert!(s.ann.is_valid());
+    }
+
     #[test]
     fn pruning_keeps_networks_valid() {
+        // The jumper fixture never converges within the cap on basic_score, so it gets a constant score:
+        // every stop-time probe is then accepted, and prunes chain through its jumpers and hidden neurons.
         let mut with_fixture = Specimen::new(2, 1);
         with_fixture.ann = pruning_fixture();
-        let fixtures = vec![("pruning_fixture", with_fixture), ("hidden", hidden()), ("minimal", minimal())];
-        let (mut probes, mut accepted) = (0, 0);
-        for (name, fixture) in &fixtures {
+        let constant = |_: &mut Specimen<f32>| -1.0;
+        let fixtures: Vec<(&str, Specimen<f32>, &dyn Fn(&mut Specimen<f32>) -> f32)> = vec![
+            ("pruning_fixture", with_fixture, &constant),
+            ("hidden", hidden(), &basic_score),
+            ("minimal", minimal(), &basic_score),
+        ];
+        for (name, fixture, score) in &fixtures {
+            let (mut probes, mut accepted) = (0, 0);
             for seed in 1..=3 {
                 let mut s = fixture.clone();
                 let mut rng = StdRng::seed_from_u64(seed);
@@ -1668,14 +1727,17 @@ mod tests {
                         }
                     }
                     if !s.is_tuned() {
-                        s.fitness = basic_score(&mut s);
+                        s.fitness = score(&mut s);
                     }
                     cycles += 1;
                 }
             }
+            println!("pruning_keeps_networks_valid: {}: {} probes, {} accepted", name, probes, accepted);
+            assert!(probes >= 1, "{}: no probe was ever handed out", name);
+            if *name == "pruning_fixture" {
+                assert!(accepted >= 1, "{}: no prune was accepted", name);
+            }
         }
-        println!("pruning_keeps_networks_valid: {} probes, {} accepted", probes, accepted);
-        assert!(probes >= 1, "no probe was ever handed out");
     }
 
     #[test]
