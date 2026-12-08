@@ -74,10 +74,11 @@ loop {
 A few rules keep the search honest:
 - Score each specimen in place (or on a copy of `specimen.ann`), never on a clone of the whole specimen: a clone copies its tuning state.
 - Scores must stay comparable from one cycle to the next: don't change the task data or a network setting such as `alpha` mid-run.
-- Save right after `evolve()`. Mid-tuning, a specimen's genome holds the candidate being tried, not its best weights. Tuning state is never saved: a loaded specimen restarts tuning from its saved weights, taking its saved `fitness` as their score.
+- Save right after `evolve()`. Mid-tuning, a specimen's genome holds the candidate being tried or a pruned trial network, not its best weights. Tuning state is never saved: a loaded specimen restarts tuning from its saved weights, taking its saved `fitness` as their score.
 - So reset a loaded specimen's `fitness` to `f32::NAN` before its first `exploitation()` when that saved score isn't one your current scoring function would give. That includes every file written before CMA-ES tuning: it saved unscored specimens with a placeholder fitness of `0.0`, which tuning would otherwise treat as a real (and often unbeatable) score.
 - If your scoring function only returns NaN, every specimen finishes tuning unscored and `evolve()` can't advance (`generation_counter` stays put).
-- Each specimen's tuning stops by itself (`specimen.tuning_stop()` says why), or after `set_max_tuning_steps()` CMA-ES steps (10,000 by default). Calling `evolve()` earlier, every k cycles, also works: seeds carry their unfinished tuning into the next generation.
+- Each specimen's tuning stops by itself (`specimen.tuning_stop()` says why), or after `set_max_tuning_steps()` CMA-ES steps (10,000 by default). Calling `evolve()` earlier, every k cycles, also works: seeds carry their unfinished tuning into the next generation. With pruning, a seed still tuning can then accept a prune, so the population's best can drop by up to 0.1% per accepted prune.
+- Weight tuning also prunes (EANT2, 2009): when tuning converges, the least significant connection is tried at weight 0 and removed if the score drops by at most 0.1%.
 - CMA-ES keeps an n×n covariance matrix per specimen (about 2·n² `f64`s, 1.4 MB at n = 300) and decomposes it in O(n³) every few steps, so keep networks to a few hundred weights.
 
 The *score/fitness* function is the representation of 'how well an _individual_ performs' in a population for the defined problem. A high value means a high fit.
@@ -126,7 +127,7 @@ cargo run --example mnist --release
 - [X] Implement CMA-ES (Covariance Matrix Adaptation - Evolution Strategy) for weight tuning.
 - [ ] Implement its multi-objective optimization (MO-CMA-ES).
 - [ ] Add advanced scoring methods (looking into python's scikit-learn library might be a good start).
-- [ ] Implement the EANT2 pruning method of unnecessary connections during neuro-evolution.
+- [X] Implement the EANT2 pruning method of unnecessary connections during neuro-evolution.
 - [ ] Improve API documentation.
 - [X] Limit the number of concurrent renderer process and put it in a non blocking thread.
 - [ ] Fix dependencies versions when hitting first beta.
