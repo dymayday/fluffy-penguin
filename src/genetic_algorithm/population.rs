@@ -1243,9 +1243,12 @@ mod tests {
             s.fitness = -5.0;
         }
 
-        // Evolve several times with crossover off to guarantee structural additions occur.
+        // Evolve several times with crossover off to guarantee structural additions occur, and
+        // verify BOTH per-specimen uniqueness AND full population-wide GIN/neuron-ID consistency.
         for _ in 0..8 {
             pop.evolve();
+            crate::serialization::validate_population(&pop)
+                .expect("population-wide GIN and neuron-ID invariants must hold after evolve");
             for s in pop.species() {
                 let mut seen_gins = HashSet::new();
                 for g in s.ann().genome() {
@@ -1261,7 +1264,7 @@ mod tests {
                 s.fitness = s.ann().genome().len() as f32;
             }
         }
-        assert!(pop.gin >= 51);
+        assert!(pop.gin > 51, "expected structural additions above injected GIN 51");
         assert!(pop.nn_id >= 21);
 
         // Now inject an incompatible specimen (wrong input_size = 3) and confirm save_to_file
@@ -1307,12 +1310,20 @@ mod tests {
 
             let p1 = run(12345);
             let p2 = run(12345);
+            let p_diff = run(99999);
             assert_eq!(p1.generation(), p2.generation());
             assert_eq!(p1.species().len(), p2.species().len());
             for (s1, s2) in p1.species().iter().zip(p2.species().iter()) {
                 assert_eq!(s1.ann(), s2.ann());
                 assert_eq!(s1.fitness.to_bits(), s2.fitness.to_bits());
             }
+            assert!(
+                p1.species()
+                    .iter()
+                    .zip(p_diff.species().iter())
+                    .any(|(a, b)| a.ann() != b.ann()),
+                "different seeds must produce distinct trajectories"
+            );
         }
     }
 }

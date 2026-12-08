@@ -113,7 +113,7 @@ fn construction_and_genome_inspection() {
         }
     }
 
-    // Standalone Network public construction and evaluation.
+    // Standalone Network public construction and evaluation in exact root order [N0, N1, N2].
     let mut net = Network::new(2, 3);
     assert_eq!(net.input_size(), 2);
     assert_eq!(net.output_size(), 3);
@@ -121,10 +121,26 @@ fn construction_and_genome_inspection() {
     assert_eq!(net.genome().len(), 9);
     net.set_alpha(0.0);
     assert_eq!(net.alpha(), 0.0);
-    net.update_input(&[0.5, -0.25]);
+    let inputs = [0.5_f32, -0.25_f32];
+    let expected: Vec<f32> = net
+        .genome()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|chunk| {
+            let sum = inputs[0] * chunk[1].weight() + inputs[1] * chunk[2].weight();
+            sum * chunk[0].weight()
+        })
+        .collect();
+    net.update_input(&inputs);
     let out1 = net.evaluate();
     assert_eq!(out1.len(), 3);
-    assert!(out1.iter().all(|v| v.is_finite()));
+    for (idx, (&got, &want)) in out1.iter().zip(&expected).enumerate() {
+        assert!(
+            (got - want).abs() < 1e-6,
+            "output[{idx}] = {got}, expected root N{idx} = {want}"
+        );
+    }
     net.reset_state();
     assert_eq!(net.evaluate(), out1);
 }

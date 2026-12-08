@@ -158,14 +158,39 @@ impl Specimen<f32> {
     /// tuning state, `fitness` (to `NaN`), and recurrent state, since scores from a previous `α`
     /// are no longer comparable.
     ///
+    /// If the specimen is mid-tuning (including during a pending pruning probe), its unpruned
+    /// network and best known weights are restored before applying `alpha` and discarding the
+    /// tuner, so an unscored candidate or unaccepted pruning probe is never silently committed.
+    ///
     /// # Panics
     ///
     /// Panics if `alpha` is negative, NaN, or infinite.
     pub fn set_alpha(&mut self, alpha: f32) {
+        assert!(
+            alpha.is_finite() && alpha >= 0.0,
+            "alpha must be finite and non-negative, got {alpha}"
+        );
+        // Restore any pending pruning probe's original network before dropping the tuner.
+        if let Phase::Tuning { pending, .. } = &mut self.phase
+            && let Some(pending) = pending.take()
+        {
+            self.ann = pending.original;
+        }
+        // Restore best accepted weights (or starting weights if unscored) rather than leaving an
+        // arbitrary CMA-ES candidate in the genome.
+        match (self.best.take(), std::mem::take(&mut self.phase)) {
+            (Some((weights, _)), _) if weights.len() == self.ann.genome.len() => {
+                self.set_weights(&weights);
+            }
+            (_, Phase::AsIs(start)) | (_, Phase::Tuning { start, .. })
+                if start.len() == self.ann.genome.len() =>
+            {
+                self.set_weights(&start);
+            }
+            _ => {}
+        }
         self.ann.set_alpha(alpha);
         self.fitness = f32::NAN;
-        self.best = None;
-        self.phase = Phase::Fresh;
         self.awaiting = None;
         self.ann.reset_state();
     }
@@ -1880,17 +1905,25 @@ mod tests {
 
     #[test]
     fn set_alpha_resets_mid_tuning_and_pending_prune_state() {
-        // Trigger a pending pruning probe (whose PendingPrune.original holds the old alpha = 1.0).
+        // Trigger a pending pruning probe (whose PendingPrune.original holds the unpruned network
+        // and old alpha = 1.0).
         let (mut s, mut rng) = probing(band_score, 60);
         assert_eq!(s.awaiting, Some(Awaiting::PruneProbe));
+        let (expected_best_weights, _) = s.best.clone().expect("best recorded before probe");
+        assert!(
+            s.ann.genome.len() < expected_best_weights.len(),
+            "probe network is pruned relative to best"
+        );
         s.update_input(&[1.0, -1.0]);
         s.evaluate();
         assert!(s.ann.genome.iter().any(|n| n.is_neuron() && n.value != 0.0));
 
-        // Changing alpha must drop the pending prune, tuner, best score, fitness, and recurrent
-        // state, and never revert alpha back to 1.0 on subsequent settle/exploit.
+        // Changing alpha must restore the unpruned original network and best known weights, drop
+        // the pending prune, tuner, best score, fitness, and recurrent state, and never revert
+        // alpha back to 1.0 on subsequent settle/exploit.
         s.set_alpha(2.5);
         assert_eq!(s.ann().alpha(), 2.5);
+        assert_eq!(weights(&s), expected_best_weights);
         assert!(s.fitness.is_nan());
         assert_eq!((&s.phase, &s.best, &s.awaiting), (&Phase::Fresh, &None, &None));
         assert_clean(&s);
@@ -1918,5 +1951,36 @@ mod tests {
         assert_eq!(safe_cli_path(Path::new("-graph.dot")), PathBuf::from("./-graph.dot"));
         assert_eq!(safe_cli_path(Path::new("graph.dot")), PathBuf::from("graph.dot"));
         assert_eq!(safe_cli_path(Path::new("/tmp/-graph.dot")), PathBuf::from("/tmp/-graph.dot"));
+
+        // Exercise actual Specimen::render with an `.svg` path: must write distinct `.dot` and
+        // (when Graphviz `dot` is installed) `.svg` files without clobbering the DOT input.
+        let s = Specimen::new(2, 1);
+        let svg_arg = std::env::temp_dir().join(format!(
+            "fluffy_penguin_svg_arg_{}.svg",
+            std::process::id()
+        ));
+        let dot_expected = svg_arg.with_extension("dot");
+        let _ = std::fs::remove_file(&dot_expected);
+        let _ = std::fs::remove_file(&svg_arg);
+
+        let res = s.render(&svg_arg, "svg-path-test", false, true);
+        let dot_content = std::fs::read_to_string(&dot_expected)
+            .expect(".dot file should be written separately from .svg");
+        assert!(dot_content.starts_with("digraph \"svg-path-test\" {"));
+        match res {
+            Ok(()) => {
+                let svg_content = std::fs::read_to_string(&svg_arg).expect(".svg should exist");
+                assert!(svg_content.contains("<svg"), "expected valid SVG output");
+            }
+            Err(err) => {
+                // If Graphviz `dot` is not installed, fail only with Io(NotFound).
+                assert!(
+                    matches!(err.kind(), crate::error::ErrorKind::Io(io) if io.kind() == std::io::ErrorKind::NotFound),
+                    "unexpected render error: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&dot_expected);
+        let _ = std::fs::remove_file(&svg_arg);
     }
 }

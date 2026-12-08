@@ -156,87 +156,84 @@ impl Network<f32> {
             .expect("valid network genome must evaluate cleanly")
     }
 
-    /// Internal fallible stack-machine evaluation used by [`evaluate`](Self::evaluate) and
+    /// Internal fallible O(L) depth-ordered evaluation used by [`evaluate`](Self::evaluate) and
     /// [`is_valid`](Self::is_valid).
     pub(crate) fn try_evaluate(&mut self) -> Option<Vec<f32>> {
-        // Evaluates the linear genome from right to left like a stack machine. When a JumpForward
-        // gene references a source neuron not yet computed in this pass, that source's sub-genome
-        // is pushed to the work stack first and the JumpForward is retried immediately after.
-        let mut neuron_input_stack: Vec<f32> = Vec::new();
-        let mut neuron_id_to_value: FnvHashMap<usize, f32> = FnvHashMap::default();
-        let mut neuron_id_to_idx: FnvHashMap<usize, usize> = FnvHashMap::default();
-        for (i, node) in self.genome.iter().enumerate() {
-            if let Neuron { id } = node.allele {
-                neuron_id_to_idx.insert(id, i);
-            }
+        let parsed = self.parse()?;
+        let mut neuron_id_to_idx: FnvHashMap<usize, usize> =
+            FnvHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
+        let mut max_depth: usize = 0;
+        for neuron in &parsed {
+            neuron_id_to_idx.insert(neuron.id, neuron.index);
+            max_depth = max_depth.max(neuron.depth as usize);
         }
 
-        let mut nodes_indices_to_process: Vec<usize> = (0..self.genome.len()).collect();
-        let mut forward_in_process: Vec<usize> = Vec::new();
+        // Bucket parsed neuron indices by depth. Since `parse()` increments depth by 1 per level,
+        // `max_depth < parsed.len()`, keeping both time and memory strictly O(L) even with deeply
+        // nested overlapping forward jumpers.
+        let mut by_depth: Vec<Vec<usize>> = vec![Vec::new(); max_depth + 1];
+        for (pos, neuron) in parsed.iter().enumerate() {
+            by_depth[neuron.depth as usize].push(pos);
+        }
 
-        'node_eval: while let Some(node_idx) = nodes_indices_to_process.pop() {
-            let node = &self.genome[node_idx];
-            match node.allele {
-                Input { label } => {
-                    let raw = *self.input_map.get(label)?;
-                    let input_value = activation::isrlu(raw, self.alpha) * node.w;
-                    neuron_input_stack.push(input_value);
-                }
-                JumpRecurrent { source_id } => {
-                    // A recurrent connection carries the source neuron's previous output o(t-1)
-                    // (CGE paper, Eq. 5), even if the source was already evaluated in this pass.
-                    // `.value` is only updated after the whole pass, so it still holds o(t-1).
-                    let source_node_idx = *neuron_id_to_idx.get(&source_id)?;
-                    let value = node.w * self.genome[source_node_idx].value;
-                    neuron_input_stack.push(value);
-                }
-                JumpForward { source_id } => match neuron_id_to_value.get(&source_id) {
-                    None => {
-                        nodes_indices_to_process.push(node_idx);
-                        let mut sub_network_indices: Vec<usize> = Vec::new();
-                        let mut iota: i32 = 0;
-                        let mut idx = *neuron_id_to_idx.get(&source_id)?;
-                        while iota != 1 && idx < self.genome.len() {
-                            iota += self.genome[idx].iota;
-                            sub_network_indices.push(idx);
-                            idx += 1;
+        let mut neuron_id_to_value: FnvHashMap<usize, f32> =
+            FnvHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
+
+        // Evaluate from deepest neurons up to roots (depth 0): every child neuron (depth + 1) and
+        // every valid JumpForward source (depth > target.depth) is computed strictly before it is
+        // read, and each neuron is evaluated once.
+        for level in by_depth.iter().rev() {
+            for &pos in level {
+                let neuron = &parsed[pos];
+                let mut sum: f32 = 0.0;
+                for &(input_idx, _) in &neuron.inputs {
+                    let node = &self.genome[input_idx];
+                    let contribution = match node.allele {
+                        Input { label } => {
+                            let raw = *self.input_map.get(label)?;
+                            activation::isrlu(raw, self.alpha) * node.w
                         }
-                        nodes_indices_to_process.extend(sub_network_indices.iter());
-                        forward_in_process.push(source_id);
-                        continue 'node_eval;
-                    }
-                    Some(&neuron_value) => {
-                        if forward_in_process.last() == Some(&source_id) {
-                            let _ = neuron_input_stack.pop()?;
-                            let _ = forward_in_process.pop()?;
+                        JumpRecurrent { source_id } => {
+                            // A recurrent connection carries the source neuron's previous output
+                            // o(t - 1) (CGE paper, Eq. 5). `.value` is only updated after the
+                            // whole pass finishes.
+                            let source_idx = *neuron_id_to_idx.get(&source_id)?;
+                            node.w * self.genome[source_idx].value
                         }
-                        // `neuron_value` is already activated by the Neuron arm.
-                        let value = node.w * neuron_value;
-                        neuron_input_stack.push(value);
-                    }
-                },
-                Neuron { id } => {
-                    let mut neuron_value: f32 = 0.0;
-                    let input_len = 1 - node.iota;
-                    for _ in 0..input_len {
-                        neuron_value += neuron_input_stack.pop()?;
-                    }
-                    // Bounded (ISRU, not ISRLU): an unbounded activation lets weighted paths
-                    // compound until f32 overflows.
-                    neuron_value = activation::isru(neuron_value, self.alpha);
-                    neuron_id_to_value.insert(id, neuron_value);
-                    neuron_input_stack.push(neuron_value * node.w);
+                        JumpForward { source_id } => {
+                            let source_idx = *neuron_id_to_idx.get(&source_id)?;
+                            if self.genome[source_idx].depth <= neuron.depth {
+                                return None;
+                            }
+                            let &source_val = neuron_id_to_value.get(&source_id)?;
+                            node.w * source_val
+                        }
+                        Neuron { id } => {
+                            let &child_val = neuron_id_to_value.get(&id)?;
+                            child_val * node.w
+                        }
+                        Bias => node.w,
+                    };
+                    sum += contribution;
                 }
-                Bias => neuron_input_stack.push(node.w),
+                // Bounded (ISRU, not ISRLU): an unbounded activation lets weighted paths compound
+                // until f32 overflows.
+                let activated = activation::isru(sum, self.alpha);
+                neuron_id_to_value.insert(neuron.id, activated);
             }
         }
 
-        for node in &mut self.genome {
-            if let Neuron { id } = node.allele {
-                node.value = *neuron_id_to_value.get(&id)?;
-            }
+        for neuron in &parsed {
+            self.genome[neuron.index].value = neuron_id_to_value[&neuron.id];
         }
-        Some(neuron_input_stack)
+
+        // Return outputs in root (genome) order.
+        let outputs: Vec<f32> = parsed
+            .iter()
+            .filter(|n| n.parent.is_none())
+            .map(|n| neuron_id_to_value[&n.id] * self.genome[n.index].w)
+            .collect();
+        Some(outputs)
     }
 
     /// Returns a sub-network composed of one hidden Neuron (weight `0.0`) followed by a random
@@ -565,6 +562,15 @@ impl Network<f32> {
         }
         writer.write_all(b";\n\t}\n")?;
 
+        let parsed = self.parse().ok_or_else(|| {
+            render_error("cannot render DOT: malformed network genome")
+        })?;
+        let root_ids: Vec<usize> = parsed
+            .iter()
+            .filter(|n| n.parent.is_none())
+            .map(|n| n.id)
+            .collect();
+
         // Output cluster.
         writer.write_all(
             b"\tsubgraph cluster_1 {\n\
@@ -572,8 +578,8 @@ impl Network<f32> {
               \t\tnode [style=bold, color=tomato, shape=doublecircle];\n\
               \t",
         )?;
-        for i in 0..self.output_size {
-            write!(writer, "N{i} ")?;
+        for &id in &root_ids {
+            write!(writer, "N{id} ")?;
         }
         writer.write_all(b";\n\t}\n\n")?;
 
@@ -619,8 +625,8 @@ impl Network<f32> {
 
         // Align output neurons on the same rank.
         writer.write_all(b"\t{ rank=max; ")?;
-        for i in 0..self.output_size {
-            write!(writer, "N{i} ")?;
+        for &id in &root_ids {
+            write!(writer, "N{id} ")?;
         }
         writer.write_all(b"};\n")?;
 
@@ -852,7 +858,12 @@ mod tests {
 
         let child = std::thread::Builder::new()
             .stack_size(256 * 1024)
-            .spawn(move || Network::crossover(&a, &b_net, 1.0, 0.5))
+            .spawn(move || {
+                assert!(crate::serialization::parents_compatible_for_crossover(
+                    &a, &b_net
+                ));
+                Network::crossover(&a, &b_net, 1.0, 0.5)
+            })
             .expect("spawn small-stack thread")
             .join()
             .expect("iterative crossover should not overflow a 256 KiB stack");
@@ -869,5 +880,79 @@ mod tests {
                 .any(|g| g.gin == extra_gin_b && g.allele == Input { label: 1 }),
             "child must inherit parent B's Input(1)"
         );
+    }
+
+    #[test]
+    fn evaluate_returns_outputs_in_root_order() {
+        // Two distinct roots N0 (weight 0.5, input weight 1.0 -> 1.0 * 0.5 = 0.5)
+        // and N1 (weight 0.25, input weight -2.0 -> -2.0 * 0.25 = -0.5) with α = 0 (identity).
+        let mut n0 = n(0, 1, 1, 0);
+        n0.w = 0.5;
+        let mut i0 = i(0, 2);
+        i0.w = 1.0;
+        let mut n1 = n(1, 3, 1, 0);
+        n1.w = 0.25;
+        let mut i1 = i(0, 4);
+        i1.w = -2.0;
+
+        let mut net = Network::from_genome(vec![n0, i0, n1, i1], 1, 2);
+        net.set_alpha(0.0);
+        net.update_input(&[1.0]);
+        assert_eq!(net.evaluate(), vec![0.5, -0.5]);
+    }
+
+    #[test]
+    fn deep_nested_forward_jumpers_evaluate_in_linear_time_and_memory() {
+        // Build a 1,500-deep chain where every neuron at depth d <= depth - 2 also has a
+        // JumpForward to depth d + 2 (overlapping forward jumpers that caused quadratic/OOM queue
+        // growth in the old stack-machine scheduler).
+        let depth = 1_500_usize;
+        let mut genome = Vec::with_capacity(depth * 2 + 2);
+        let mut gin = 1_usize;
+        for d in 0..depth {
+            let has_jf = d + 2 <= depth;
+            let arity = if has_jf { 2 } else { 1 };
+            let mut neuron = n(d, gin, arity, d as u16);
+            neuron.w = 0.5;
+            genome.push(neuron);
+            gin += 1;
+            if has_jf {
+                let mut jumper = jf(d + 2, gin, (d + 1) as u16);
+                jumper.w = 0.25;
+                genome.push(jumper);
+                gin += 1;
+            }
+        }
+        let mut leaf_neuron = n(depth, gin, 1, depth as u16);
+        leaf_neuron.w = 0.5;
+        genome.push(leaf_neuron);
+        gin += 1;
+        genome.push(i(0, gin));
+
+        let mut net = Network::from_genome(genome, 1, 1);
+        assert!(net.is_valid());
+        net.update_input(&[1.0]);
+        let out = net.evaluate();
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_finite());
+    }
+
+    #[test]
+    fn render_to_dot_uses_parsed_sparse_root_ids() {
+        let net = Network::from_genome(vec![n(42, 1, 1, 0), i(0, 2)], 1, 1);
+        let path = std::env::temp_dir().join(format!(
+            "fluffy_penguin_sparse_root_{}.dot",
+            std::process::id()
+        ));
+        net.render_to_dot(&path, "sparse", false, false).unwrap();
+        let dot = std::fs::read_to_string(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        assert!(dot.contains("N42 "), "expected root N42 in DOT:\n{dot}");
+        assert!(
+            dot.contains("{ rank=max; N42 };"),
+            "expected rank=max for N42:\n{dot}"
+        );
+        assert!(!dot.contains("N0 "), "must not invent phantom N0:\n{dot}");
     }
 }

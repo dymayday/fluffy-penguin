@@ -179,6 +179,18 @@ pub(crate) fn validate_network(net: &Network<f32>) -> GenResult<()> {
     }
     let mut gins: FnvHashSet<usize> = FnvHashSet::default();
     for node in &net.genome {
+        if !node.w.is_finite() {
+            return Err(serialization_error(format!(
+                "non-finite weight {} on gene GIN {}",
+                node.w, node.gin
+            )));
+        }
+        if !node.value.is_finite() {
+            return Err(serialization_error(format!(
+                "non-finite cached value {} on gene GIN {}",
+                node.value, node.gin
+            )));
+        }
         if !gins.insert(node.gin) {
             return Err(serialization_error(format!(
                 "duplicate GIN {} within a single genome",
@@ -299,19 +311,34 @@ fn validate_network_group(networks: &[&Network<f32>]) -> GenResult<(usize, usize
         }
     }
 
-    // Verify global neuron parent graph is acyclic: every neuron reaches None in < N steps.
-    let limit = neuron_ledger.len();
+    // Verify global neuron parent graph is acyclic in O(N) using 3-color DFS caching:
+    // 0 = unvisited, 1 = visiting (on current path), 2 = verified acyclic.
+    let mut state: FnvHashMap<usize, u8> =
+        FnvHashMap::with_capacity_and_hasher(neuron_ledger.len(), Default::default());
+    let mut path = Vec::new();
     for &start_id in neuron_ledger.keys() {
+        if state.get(&start_id).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        path.clear();
         let mut current = Some(start_id);
-        let mut steps = 0;
         while let Some(id) = current {
-            if steps >= limit {
-                return Err(serialization_error(
-                    "cycle detected in population neuron parent graph",
-                ));
+            match state.get(&id).copied().unwrap_or(0) {
+                2 => break,
+                1 => {
+                    return Err(serialization_error(
+                        "cycle detected in population neuron parent graph",
+                    ));
+                }
+                _ => {
+                    state.insert(id, 1);
+                    path.push(id);
+                    current = neuron_ledger.get(&id).and_then(|&(_, parent)| parent);
+                }
             }
-            steps += 1;
-            current = neuron_ledger.get(&id).and_then(|&(_, parent)| parent);
+        }
+        for id in &path {
+            state.insert(*id, 2);
         }
     }
 
@@ -324,8 +351,9 @@ pub(crate) fn parents_compatible_for_crossover(a: &Network<f32>, b: &Network<f32
     validate_network_group(&[a, b]).is_ok()
 }
 
-/// Validates a [`Population<f32>`] symmetrically on save and load.
-pub(crate) fn validate_population(population: &Population<f32>) -> GenResult<()> {
+/// Validates population configuration and cross-specimen innovation invariants, returning
+/// `(max_gin, max_neuron_id)`.
+fn validate_population_core(population: &Population<f32>) -> GenResult<(usize, usize)> {
     if population.species.len() < 2 {
         return Err(serialization_error(
             "population must contain at least 2 specimens",
@@ -347,7 +375,12 @@ pub(crate) fn validate_population(population: &Population<f32>) -> GenResult<()>
     }
 
     let networks: Vec<&Network<f32>> = population.species.iter().map(|s| &s.ann).collect();
-    let (max_gin, max_neuron_id) = validate_network_group(&networks)?;
+    validate_network_group(&networks)
+}
+
+/// Validates a loaded [`Population<f32>`], including persisted counter bounds.
+pub(crate) fn validate_population(population: &Population<f32>) -> GenResult<()> {
+    let (max_gin, max_neuron_id) = validate_population_core(population)?;
 
     if population.gin < max_gin {
         return Err(serialization_error(format!(
@@ -410,8 +443,13 @@ pub(crate) fn load_specimen(file_path: &Path) -> GenResult<Specimen<f32>> {
 }
 
 pub(crate) fn save_population(population: &Population<f32>, file_path: &Path) -> GenResult<()> {
-    validate_population(population)?;
-    let bytes = encode_with_header(POPULATION_HEADER, &PopulationV1::from(population))?;
+    let (max_gin, max_neuron_id) = validate_population_core(population)?;
+    let mut dto = PopulationV1::from(population);
+    // If a compatible evolved specimen from the same lineage was placed via `species_mut()`
+    // before calling `evolve()`, persist synced counters so the saved file always reloads cleanly.
+    dto.gin = dto.gin.max(max_gin);
+    dto.nn_id = dto.nn_id.max(max_neuron_id + 1);
+    let bytes = encode_with_header(POPULATION_HEADER, &dto)?;
     crate::ensure_parent_dir(file_path)?;
     std::fs::write(file_path, bytes)?;
     Ok(())
@@ -504,6 +542,88 @@ mod tests {
             ErrorKind::Serialization(_)
         ));
         let _ = std::fs::remove_file(&path);
+
+        // Also reject Neuron { id: usize::MAX } inside a saved Population file.
+        let pop_dto = PopulationV1 {
+            species: vec![SpecimenV1::from(&s), SpecimenV1::from(&s)],
+            generation_counter: 0,
+            gin: 2,
+            nn_id: usize::MAX,
+            lambda: 1,
+            crossover_rate: 0.5,
+            max_tuning_steps: 10,
+        };
+        let pop_bytes = encode_with_header(POPULATION_HEADER, &pop_dto).unwrap();
+        let pop_path = temp_path("max_id_pop");
+        std::fs::write(&pop_path, pop_bytes).unwrap();
+        assert!(matches!(
+            Population::load_from_file(&pop_path).unwrap_err().kind(),
+            ErrorKind::Serialization(_)
+        ));
+        let _ = std::fs::remove_file(&pop_path);
+    }
+
+    #[test]
+    fn rejects_non_finite_weights_and_values_symmetrically() {
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut s = Specimen::new(1, 1);
+            s.ann.genome[0].w = bad;
+            assert!(matches!(
+                validate_specimen(&s).unwrap_err().kind(),
+                ErrorKind::Serialization(_)
+            ));
+
+            let bytes = encode_with_header(SPECIMEN_HEADER, &SpecimenV1::from(&s)).unwrap();
+            let path = temp_path("non_finite_w");
+            std::fs::write(&path, bytes).unwrap();
+            assert!(matches!(
+                Specimen::load_from_file(&path).unwrap_err().kind(),
+                ErrorKind::Serialization(_)
+            ));
+            let _ = std::fs::remove_file(&path);
+        }
+
+        let mut s = Specimen::new(1, 1);
+        s.ann.genome[0].value = f32::NAN;
+        assert!(matches!(
+            validate_specimen(&s).unwrap_err().kind(),
+            ErrorKind::Serialization(_)
+        ));
+    }
+
+    #[test]
+    fn save_population_syncs_counters_when_compatible_later_champion_is_injected() {
+        let mut pop = Population::with_seed(4, 2, 1, 99);
+        pop.set_max_tuning_steps(2);
+        let save_gen1 = temp_path("gen1_pop");
+        for s in pop.species_mut() {
+            s.fitness = 1.0;
+        }
+        pop.evolve();
+        pop.save_to_file(&save_gen1).unwrap();
+
+        // Keep evolving so counters and genomes advance further in the same lineage.
+        for _ in 0..5 {
+            for s in pop.species_mut() {
+                s.fitness = s.ann().genome().len() as f32;
+            }
+            pop.evolve();
+        }
+        let champ = pop.species()[0].clone();
+
+        // Inject the later champion from the same run back into the earlier saved population.
+        let mut earlier = Population::load_from_file(&save_gen1).unwrap();
+        earlier.species_mut()[3] = champ;
+        let save_merged = temp_path("gen1_with_champ");
+        earlier
+            .save_to_file(&save_merged)
+            .expect("compatible champion from same lineage must save cleanly");
+        let reloaded = Population::load_from_file(&save_merged)
+            .expect("saved population with synced counters must reload cleanly");
+        assert_eq!(reloaded.species()[3].ann(), earlier.species()[3].ann());
+
+        let _ = std::fs::remove_file(&save_gen1);
+        let _ = std::fs::remove_file(&save_merged);
     }
 
     #[test]

@@ -216,6 +216,21 @@ fn deterministic_with_seed_mutation_only() {
         "expected structural mutations to grow at least one genome"
     );
     assert_populations_bit_identical(&pop_a, &pop_b);
+
+    let mut pop_diff = Population::with_seed(6, 2, 1, seed.wrapping_add(1));
+    pop_diff
+        .set_lambda(3)
+        .set_crossover_rate(0.0)
+        .set_max_tuning_steps(2);
+    run_generations(&mut pop_diff, 4);
+    assert!(
+        pop_a
+            .species()
+            .iter()
+            .zip(pop_diff.species().iter())
+            .any(|(a, b)| a.ann() != b.ann()),
+        "different seeds must diverge"
+    );
 }
 
 #[test]
@@ -242,6 +257,21 @@ fn deterministic_with_seed_with_crossover() {
         "expected crossover/mutation to produce non-minimal genomes"
     );
     assert_populations_bit_identical(&pop_a, &pop_b);
+
+    let mut pop_diff = Population::with_seed(8, 2, 1, seed.wrapping_add(1));
+    pop_diff
+        .set_lambda(4)
+        .set_crossover_rate(1.0)
+        .set_max_tuning_steps(2);
+    run_generations(&mut pop_diff, 5);
+    assert!(
+        pop_a
+            .species()
+            .iter()
+            .zip(pop_diff.species().iter())
+            .any(|(a, b)| a.ann() != b.ann()),
+        "different seeds must diverge"
+    );
 }
 
 #[test]
