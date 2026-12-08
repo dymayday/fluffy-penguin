@@ -64,6 +64,12 @@ impl Specimen<f32> {
         Specimen::fresh(input_size, output_size, Network::<f32>::new(input_size, output_size))
     }
 
+    /// An unscored copy of this Specimen's network, without its tuning state (which can be
+    /// megabytes of CMA-ES matrices).
+    pub(crate) fn offspring_of(&self) -> Self {
+        Specimen::fresh(self.input_size, self.output_size, self.ann.clone())
+    }
+
     /// Build a Specimen from the example in our research papers.
     /// This corresponds to an ANN with 2 inputs and 1 output.
     pub fn new_from_example() -> Self {
