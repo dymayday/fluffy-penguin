@@ -4,7 +4,7 @@ use std::error::Error as StdError;
 use std::result;
 use std::{fmt, io};
 
-use bincode::Error as BincodeError;
+use postcard::Error as PostcardError;
 
 /// A type alias for `Result<T, GenError>`.
 pub type GenResult<T> = result::Result<T, GenError>;
@@ -44,8 +44,8 @@ impl GenError {
 pub enum ErrorKind {
     /// An I/O error that occurred while processing a data stream.
     Io(io::Error),
-    /// An error of this kind occurs only when using the Bincode (ser)deserializer.
-    SerDeserializeError(BincodeError),
+    /// An error of this kind occurs only when using the Postcard (ser)deserializer.
+    SerDeserializeError(PostcardError),
 }
 
 
@@ -83,8 +83,8 @@ impl From<GenError> for io::Error {
 }
 
 
-impl From<BincodeError> for GenError {
-    fn from(err: BincodeError) -> Self {
+impl From<PostcardError> for GenError {
+    fn from(err: PostcardError) -> Self {
         new_gen_error(ErrorKind::SerDeserializeError(err))
     }
 }

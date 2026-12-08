@@ -1,7 +1,7 @@
 //! A genome in EANT2 is a linear genome consisting of genes (nodes) that can take different forms (alleles).
 
 use crate::activation::TransferFunctionTrait;
-use rand::{thread_rng, Rng};
+use rand::RngExt;
 
 
 /// This value is used to check the completeness of the linear genome and sub-linear genomes
@@ -43,8 +43,7 @@ pub enum Allele {
     // Not a Node special kind of Allele, used during crossover operation to align the common parts
     // of two genomes.
     NaN,
-    // A constant input of 1 to its Neuron, so it contributes its weight. Appended last to keep
-    // the bincode variant indices of older files.
+    // A constant input of 1 to its Neuron, so it contributes its weight.
     Bias,
 }
 
@@ -135,7 +134,7 @@ impl Node<f32> {
 
     /// Returns a proper random weight in the space: [-1.0, 1.0], with four decimal value.
     pub fn random_weight() -> f32 {
-        thread_rng().gen_range(-1000_i32, 1001_i32) as f32 / 1000.0
+        rand::rng().random_range(-1000_i32..1001_i32) as f32 / 1000.0
     }
 
     /// Returns either or not self.allele is a Neuron

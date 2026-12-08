@@ -30,11 +30,11 @@ mod population {
 
     #[test]
     fn save_load() {
-        use rand::{thread_rng, Rng};
+        use rand::RngExt;
         use std::fs;
 
 
-        let file_name = "/tmp/pop_test.bc";
+        let file_name = "/tmp/pop_test.postcard";
         let population_size: usize = 10;
         let mut population = Population::new(population_size, 2, 1);
 
@@ -42,8 +42,8 @@ mod population {
         let inputs: Vec<[f32; 2]> = (0..population_size)
             .map(|_| {
                 [
-                    thread_rng().gen_range(-10_f32, 10_f32),
-                    thread_rng().gen_range(-10_f32, 10_f32),
+                    rand::rng().random_range(-10_f32..10_f32),
+                    rand::rng().random_range(-10_f32..10_f32),
                 ]
             })
             .collect();

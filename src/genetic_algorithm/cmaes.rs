@@ -2,8 +2,8 @@
 //! `f64` vectors. Lower values are better.
 
 use nalgebra::{DMatrix, DVector};
-use rand::distributions::StandardNormal;
-use rand::Rng;
+use rand_distr::StandardNormal;
+use rand::{Rng, RngExt};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -593,9 +593,9 @@ pub(crate) fn rank(values: &[Option<f64>]) -> Vec<usize> {
 mod tests {
     use super::*;
     use nalgebra::{DMatrix, DVector};
-    use rand::distributions::StandardNormal;
+    use rand_distr::StandardNormal;
     use rand::rngs::StdRng;
-    use rand::{Rng, SeedableRng};
+    use rand::{RngExt, SeedableRng};
 
     fn close(a: f64, b: f64, tol: f64) -> bool {
         (a - b).abs() <= tol * 1.0_f64.max(a.abs()).max(b.abs())
@@ -1004,7 +1004,7 @@ mod tests {
     fn stagnation_fires_on_random_values() {
         let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
         let mut noise = StdRng::seed_from_u64(99);
-        let stop = run_until_stop(&mut es, |_| noise.gen_range(0.0, 1.0), 1, 2_000);
+        let stop = run_until_stop(&mut es, |_| noise.random_range(0.0..1.0), 1, 2_000);
         assert_eq!(stop, Some(TuningStop::Stagnation), "after {} steps", es.steps);
     }
 

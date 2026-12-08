@@ -9,7 +9,7 @@ use crate::cge::node::Allele::*;
 use crate::cge::node::{Node, Source, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
 use crate::utils::create_parent_directory;
 use fnv::{FnvHashMap, FnvHashSet};
-use rand::{thread_rng, Rng};
+use rand::RngExt;
 use std::fs::File;
 use std::io::BufWriter;
 use std::io::Write;
@@ -276,13 +276,13 @@ impl Network<f32> {
         depth: u16,
         input_map: &[f32],
     ) -> Vec<Node<f32>> {
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
 
         // New hidden neurons connect to about 50% of the inputs, chosen at random, which makes
         // the search for new structures "more stochastic" (EANT2 2009).
-        let mut labels: Vec<usize> = (0..input_map.len()).filter(|_| rng.gen_bool(0.5)).collect();
+        let mut labels: Vec<usize> = (0..input_map.len()).filter(|_| rng.random_bool(0.5)).collect();
         if labels.is_empty() && !input_map.is_empty() {
-            labels.push(rng.gen_range(0, input_map.len()));
+            labels.push(rng.random_range(0..input_map.len()));
         }
 
         let mut subgenome: Vec<Node<f32>> = Vec::with_capacity(1 + labels.len());

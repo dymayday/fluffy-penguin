@@ -3,9 +3,9 @@
 use crate::cge::network::Network;
 use crate::cge::node::{Allele, Allele::*, Node, Source, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
 use fnv::{FnvHashMap, FnvHashSet};
-use rand::{seq::SliceRandom, thread_rng};
+use rand::seq::{IndexedRandom, SliceRandom};
 #[cfg(test)]
-use rand::Rng;
+use rand::RngExt;
 use std::collections::BTreeMap;
 use std::ops::Range;
 
@@ -169,7 +169,7 @@ impl Network<f32> {
             return None;
         }
         let parents: Vec<&ParsedNeuron> = parsed.iter().filter(|n| n.depth.checked_add(1).is_some()).collect();
-        let parent = parents.choose(&mut thread_rng())?;
+        let parent = parents.choose(&mut rand::rng())?;
         let subgenome = Network::gen_random_subnetwork(nn_id, gin + 1, parent.depth, &self.input_map);
         let new_gin = gin + subgenome.len();
         self.genome[parent.index].iota -= 1;
@@ -185,7 +185,7 @@ impl Network<f32> {
             Some(parsed) => parsed.iter().filter(|n| n.parent.is_some()).map(|n| n.id).collect(),
             None => return false,
         };
-        ids.shuffle(&mut thread_rng());
+        ids.shuffle(&mut rand::rng());
         self.remove_first_valid_subnetwork(&ids)
     }
 
@@ -370,7 +370,7 @@ impl Network<f32> {
             }
         }
 
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
         let &(target, kinds, len) = candidates.choose(&mut rng)?;
         let kind = *kinds[..len].choose(&mut rng)?;
         let present: FnvHashSet<Source> = target.inputs.iter().map(|&(_, s)| s).collect();
@@ -427,7 +427,7 @@ impl Network<f32> {
             .filter(|(_, removable)| !removable.is_empty())
             .collect();
 
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
         let (index, removable) = match candidates.choose(&mut rng) {
             Some(candidate) => candidate,
             None => return false,
@@ -504,7 +504,7 @@ impl Network<f32> {
             .filter(|t| !t.inputs.iter().any(|&(_, s)| s == Source::Bias))
             .map(|t| t.index)
             .collect();
-        let index = *targets.choose(&mut thread_rng())?;
+        let index = *targets.choose(&mut rand::rng())?;
         self.genome[index].iota -= 1;
         self.genome.insert(index + 1, Node::new(Bias, gin + 1, 0.0, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE));
         self.update();
@@ -516,12 +516,12 @@ impl Network<f32> {
     /// `(gin, nn_id)`.
     #[cfg(test)]
     pub(crate) fn grown(input_count: usize, output_size: usize) -> (Self, usize, usize) {
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
         let mut network = Network::new(input_count, output_size);
         let mut gin = network.genome.iter().map(|n| n.gin).max().unwrap();
         let mut nn_id = output_size;
-        for _ in 0..rng.gen_range(5, 11) {
-            if rng.gen_bool(0.5) {
+        for _ in 0..rng.random_range(5..11) {
+            if rng.random_bool(0.5) {
                 if let Some(g) = network.add_connection(gin) {
                     gin = g;
                     continue;
