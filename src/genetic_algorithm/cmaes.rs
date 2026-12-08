@@ -198,10 +198,7 @@ impl Cmaes {
     fn complete_step(&mut self) {
         let present: Vec<f64> = self.values.iter().filter_map(|v| *v).collect();
         if let Some(&best) = present.iter().min_by(|a, b| a.partial_cmp(b).expect("no NaN")) {
-            let mut scratch = present.clone();
-            let middle = scratch.len() / 2;
-            let (_, median, _) = scratch.select_nth_unstable_by(middle, |a, b| a.partial_cmp(b).expect("no NaN"));
-            let median = *median;
+            let median = median(&present);
             for (history, value) in [(&mut self.best_history, best), (&mut self.median_history, median)].iter_mut() {
                 history.push_back(*value);
                 if history.len() > MAX_HISTORY {
@@ -211,16 +208,59 @@ impl Cmaes {
         }
 
         let empty = self.values.iter().all(|v| v.map_or(true, |v| v == f64::INFINITY));
+        let mut condition = None;
         if empty {
             self.stop = Some(TuningStop::EmptyStep);
         } else if present.len() >= self.mu {
             let proposal = self.propose();
-            if self.try_commit(proposal).is_err() {
-                self.stop = Some(TuningStop::Numerical);
+            match self.try_commit(proposal) {
+                Ok(c) => condition = c,
+                Err(stop) => self.stop = Some(stop),
             }
         }
         self.steps += 1;
         self.z.clear();
+        if self.stop.is_none() {
+            self.stop = self.convergence_stop(condition, &present);
+        }
+    }
+
+
+    /// Hansen 2016 B.3's ConditionCov, TolFun, TolX and Stagnation, in that order.
+    fn convergence_stop(&self, condition: Option<f64>, latest: &[f64]) -> Option<TuningStop> {
+        if condition.map_or(false, |c| c > 1e14) {
+            return Some(TuningStop::ConditionCov);
+        }
+
+        let nf = self.n as f64;
+        let h = 10 + (30.0 * nf / self.lambda as f64).ceil() as usize;
+        if self.best_history.len() >= h {
+            let recent = self.best_history.iter().skip(self.best_history.len() - h).chain(latest);
+            let (lo, hi) = recent.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let all_finite = self.best_history.iter().skip(self.best_history.len() - h).chain(latest).all(|v| v.is_finite());
+            if all_finite && hi - lo < 1e-12 {
+                return Some(TuningStop::TolFun);
+            }
+        }
+
+        let tiny = |v: f64| self.sigma * v < self.tol_x;
+        if (0..self.n).all(|i| tiny(self.c[(i, i)].sqrt()) && tiny(self.pc[i].abs())) {
+            return Some(TuningStop::TolX);
+        }
+
+        let shortest = (120.0 + 30.0 * nf / self.lambda as f64).ceil() as usize;
+        let window = ((0.2 * self.steps as f64).ceil() as usize).max(shortest).min(MAX_HISTORY);
+        if self.best_history.len() >= window {
+            let part = (0.3 * window as f64).ceil() as usize;
+            let stagnant = |history: &VecDeque<f64>| {
+                let last: Vec<f64> = history.iter().skip(history.len() - window).cloned().collect();
+                median(&last[last.len() - part..]) >= median(&last[..part])
+            };
+            if stagnant(&self.best_history) && stagnant(&self.median_history) {
+                return Some(TuningStop::Stagnation);
+            }
+        }
+        None
     }
 
 
@@ -319,6 +359,15 @@ fn decompose(c: &DMatrix<f64>, n: usize) -> Result<(DMatrix<f64>, DMatrix<f64>, 
     } else {
         Err(TuningStop::Numerical)
     }
+}
+
+
+/// The `len/2` order statistic of non-NaN `values`, on a scratch copy (never an average, so
+/// infinities can't make NaN).
+fn median(values: &[f64]) -> f64 {
+    let mut scratch = values.to_vec();
+    let middle = scratch.len() / 2;
+    *scratch.select_nth_unstable_by(middle, |a, b| a.partial_cmp(b).expect("no NaN")).1
 }
 
 
@@ -714,6 +763,71 @@ mod tests {
         let (k, _) = es.ask(&mut rng).unwrap();
         es.tell(k, Some(1.0));
         es.tell(k, Some(2.0));
+    }
+
+    /// Runs whole steps until a stopping rule fires or `max_steps`; returns the stop.
+    fn run_until_stop(es: &mut Cmaes, mut f: impl FnMut(&DVector<f64>) -> f64, seed: u64, max_steps: usize) -> Option<TuningStop> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        while es.steps < max_steps {
+            for _ in 0..es.lambda {
+                let (k, x) = es.ask(&mut rng)?;
+                let value = f(&x);
+                es.tell(k, Some(value));
+            }
+            if es.stop.is_some() {
+                return es.stop;
+            }
+        }
+        None
+    }
+
+    fn h(es: &Cmaes) -> usize {
+        10 + (30.0 * es.n as f64 / es.lambda as f64).ceil() as usize
+    }
+
+    #[test]
+    fn tolfun_fires_on_a_constant_function() {
+        let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
+        assert_eq!(run_until_stop(&mut es, |_| 1.0, 1, 5_000), Some(TuningStop::TolFun));
+        assert!(es.steps >= h(&es), "stopped after {} steps, before h = {}", es.steps, h(&es));
+    }
+
+    #[test]
+    fn tolx_fires_on_a_scaled_sphere() {
+        let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
+        let stop = run_until_stop(&mut es, |x| 1e30 * sphere(x), 1, 20_000);
+        assert_eq!(stop, Some(TuningStop::TolX), "after {} steps", es.steps);
+    }
+
+    #[test]
+    fn stagnation_fires_on_random_values() {
+        let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
+        let mut noise = StdRng::seed_from_u64(99);
+        let stop = run_until_stop(&mut es, |_| noise.gen_range(0.0, 1.0), 1, 2_000);
+        assert_eq!(stop, Some(TuningStop::Stagnation), "after {} steps", es.steps);
+    }
+
+    #[test]
+    fn conditioncov_fires_on_ill_conditioned_c() {
+        let mut es = Cmaes::new(&[1.0, 1.0], &[1.0, 5e-8]);
+        let stop = run_until_stop(&mut es, sphere, 1, 100);
+        assert_eq!(stop, Some(TuningStop::ConditionCov), "after {} steps", es.steps);
+        assert_eq!(es.eigen_at, es.updates, "at the first eigendecomposition");
+        assert_eq!(es.updates, 2);
+    }
+
+    #[test]
+    fn stagnation_median_never_nan() {
+        let inf = f64::INFINITY;
+        assert_eq!(median(&[-inf, inf]), inf);
+        assert_eq!(median(&[inf, -inf, -inf]), -inf);
+        let mut es = Cmaes::new(&[0.3], &[0.7]);
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..3 {
+            step(&mut es, &mut rng, &[Some(-inf), Some(inf), Some(-inf), Some(inf)]);
+        }
+        assert!(es.best_history.iter().chain(&es.median_history).all(|v| !v.is_nan()));
+        assert_eq!(es.median_history.back(), Some(&inf));
     }
 
     #[test]
