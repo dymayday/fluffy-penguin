@@ -386,6 +386,10 @@ impl Specimen<f32> {
 
     /// Load a Specimen from a Bincode file.
     /// https://github.com/TyOverby/bincode
+    ///
+    /// Tuning restarts from the saved weights and takes the saved `fitness` as their score. Set
+    /// `fitness` to NaN first if that score isn't comparable with your scoring function: files
+    /// written before CMA-ES tuning saved unscored specimens with a placeholder `0.0`.
     pub fn load_from_file(file_name: &str) -> Self {
         use bincode::deserialize_from;
         use std::fs::File;

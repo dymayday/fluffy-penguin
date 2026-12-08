@@ -74,7 +74,8 @@ loop {
 A few rules keep the search honest:
 - Score each specimen in place (or on a copy of `specimen.ann`), never on a clone of the whole specimen: a clone copies its tuning state.
 - Scores must stay comparable from one cycle to the next: don't change the task data or a network setting such as `alpha` mid-run.
-- Save right after `evolve()`. Mid-tuning, a specimen's genome holds the candidate being tried, not its best weights. Tuning state is never saved: a loaded specimen restarts tuning from its saved weights.
+- Save right after `evolve()`. Mid-tuning, a specimen's genome holds the candidate being tried, not its best weights. Tuning state is never saved: a loaded specimen restarts tuning from its saved weights, taking its saved `fitness` as their score.
+- So reset a loaded specimen's `fitness` to `f32::NAN` before its first `exploitation()` when that saved score isn't one your current scoring function would give. That includes every file written before CMA-ES tuning: it saved unscored specimens with a placeholder fitness of `0.0`, which tuning would otherwise treat as a real (and often unbeatable) score.
 - If your scoring function only returns NaN, every specimen finishes tuning unscored and `evolve()` can't advance (`generation_counter` stays put).
 - Each specimen's tuning stops by itself (`specimen.tuning_stop()` says why), or after `set_max_tuning_steps()` CMA-ES steps (10,000 by default). Calling `evolve()` earlier, every k cycles, also works: seeds carry their unfinished tuning into the next generation.
 - CMA-ES keeps an n×n covariance matrix per specimen (about 2·n² `f64`s, 1.4 MB at n = 300) and decomposes it in O(n³) every few steps, so keep networks to a few hundred weights.

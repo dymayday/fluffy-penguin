@@ -325,7 +325,10 @@ fn _test_population_selection(
     let population_size: usize = 8;
     let input_size: usize = 8;
     let output_size: usize = 9;
-    let mutation_size: usize = 800;
+    // Structure generations to run. The scores are random, so no stopping rule would fire for
+    // hundreds of steps on these 81-weight networks: a small tuning cap keeps generations short.
+    let generations: usize = 8;
+    let max_tuning_steps: usize = 20;
     let cycle_stop: usize = 1;
 
     // let mut population: Population<f32> =
@@ -338,8 +341,9 @@ fn _test_population_selection(
         let mut file_to_remove: Vec<String> = Vec::with_capacity(population_size);
         let mut population: Population<f32> =
             Population::new(population_size, input_size, output_size);
+        population.set_max_tuning_steps(max_tuning_steps);
 
-        for _smi in 0..mutation_size {
+        while population.generation_counter < generations {
             loop_counter += 1;
             println!("Loop counter = {:>6}", loop_counter);
 
