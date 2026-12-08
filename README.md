@@ -1,6 +1,6 @@
 # fluffy-penguin
 
-Implementation of the ENT2 genetic algorithm in Rust, because both are awesome =]
+Implementation of the EANT2 genetic algorithm in Rust, because both are awesome =]
 
 [Here](https://towardsdatascience.com/neat-an-awesome-approach-to-neuroevolution-3eca5cc7930f) you can find a good article about the algorithm that inspired EANT2.
 
@@ -44,14 +44,15 @@ fluffy-penguin = { git = "https://github.com/dymayday/fluffy-penguin.git" }
 
 Initializing the algorithm is simple:
 ```rust
-extern crate fluffy_penguin;
 use fluffy_penguin::genetic_algorithm::Population;
 
 let population_size: usize = 16;
 let input_size: usize = 8;
 let output_size: usize = 9;
 
-let mut population: Population<f32> = Population::new(population_size, input_size, output_size);
+// `Population::new` seeds from OS entropy; `with_seed` makes the run reproducible.
+let mut population: Population<f32> =
+    Population::with_seed(population_size, input_size, output_size, 42);
 
 loop {
     // Gives each specimen still tuning its next weights to try (CMA-ES), and sets its fitness to NaN.
@@ -59,7 +60,7 @@ loop {
 
     // The score/fitness function is yours to implement: score every specimen still tuning, in
     // place. A high value needs to represent a better fitness.
-    for specimen in population.species.iter_mut().filter(|s| !s.is_tuned()) {
+    for specimen in population.species_mut().iter_mut().filter(|s| !s.is_tuned()) {
         specimen.fitness = compute_specimen_fitness(specimen);
     }
 
@@ -72,11 +73,13 @@ loop {
 ```
 
 A few rules keep the search honest:
-- Score each specimen in place (or on a copy of `specimen.ann`), never on a clone of the whole specimen: a clone copies its tuning state.
+- Score each specimen in place (or on a copy of `specimen.ann()`), never on a clone of the whole specimen: a clone copies its tuning state.
 - Scores must stay comparable from one cycle to the next: don't change the task data or a network setting such as `alpha` mid-run.
 - Save right after `evolve()`. Mid-tuning, a specimen's genome holds the candidate being tried or a pruned trial network, not its best weights. Tuning state is never saved: a loaded specimen restarts tuning from its saved weights, taking its saved `fitness` as their score.
 - So reset a loaded specimen's `fitness` to `f32::NAN` before its first `exploitation()` when that saved score isn't one your current scoring function would give.
-- If your scoring function only returns NaN, every specimen finishes tuning unscored and `evolve()` can't advance (`generation_counter` stays put).
+- Saves use a versioned binary format (`FLPG\x01`) that is incompatible with files written by `v0.3.0` and earlier: loading one returns an error.
+- If your scoring function only returns NaN, every specimen finishes tuning unscored and `evolve()` can't advance (`population.generation()` stays put).
+- `Population::with_seed` (or `set_seed`) makes runs reproducible, bit for bit, for the same crate version, resolved `rand`/`rand_distr` versions, target architecture, and a deterministic scoring sequence. A loaded population starts with a fresh RNG unless you re-seed it with `set_seed`.
 - Each specimen's tuning stops by itself (`specimen.tuning_stop()` says why), or after `set_max_tuning_steps()` CMA-ES steps (10,000 by default). Calling `evolve()` earlier, every k cycles, also works: seeds carry their unfinished tuning into the next generation. With pruning, a seed still tuning can then accept a prune, so the population's best can drop by up to 0.1% per accepted prune.
 - Weight tuning also prunes (EANT2, 2009): when tuning converges, the least significant connection is tried at weight 0 and removed if the score drops by at most 0.1%.
 - CMA-ES keeps an n×n covariance matrix per specimen (about 2·n² `f64`s, 1.4 MB at n = 300) and decomposes it in O(n³) every few steps, so keep networks to a few hundred weights.
@@ -92,12 +95,13 @@ let population_size: usize = 8;
 let input_size: usize = 8;
 let output_size: usize = 9;
 
-let mut population: Population<f32> = Population::new(population_size, input_size, output_size);
+let population: Population<f32> = Population::new(population_size, input_size, output_size);
 
 let viz_dir = "tmp/basic/";
 let print_jumper = false; // Keep it false for a better visual experience
 let print_weights = false; // Can increase the rendering time to SVG by a lot
-population.render(viz_dir, print_jumper, print_weights);
+// Needs Graphviz's `dot` on the PATH; returns an error if any specimen fails to render.
+population.render(viz_dir, print_jumper, print_weights)?;
 ```
 
 And this should give you the representation of each individual in the population close to something like this before any mutation/neuro-evolution:
@@ -128,6 +132,6 @@ cargo run --example mnist --release
 - [ ] Implement its multi-objective optimization (MO-CMA-ES).
 - [ ] Add advanced scoring methods (looking into python's scikit-learn library might be a good start).
 - [X] Implement the EANT2 pruning method of unnecessary connections during neuro-evolution.
-- [ ] Improve API documentation.
+- [X] Improve API documentation.
 - [X] Limit the number of concurrent renderer process and put it in a non blocking thread.
-- [ ] Fix dependencies versions when hitting first beta.
+- [X] Fix dependencies versions when hitting first beta.

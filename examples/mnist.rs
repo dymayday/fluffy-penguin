@@ -2,12 +2,7 @@
 //! problem.
 //! Some work are still needed to tests the model on the a test portion of the dataset.
 
-extern crate fluffy_penguin;
-extern crate rayon;
-extern crate rulinalg;
-extern crate vision;
-
-use fluffy_penguin::genetic_algorithm::{individual::Specimen, Population};
+use fluffy_penguin::genetic_algorithm::{Population, Specimen};
 use rayon::prelude::*;
 use rulinalg::utils;
 use std::thread;
@@ -149,12 +144,12 @@ fn train_model(md: &MnistDataset) {
         "generation", "best", "mean", "worst",
     );
 
-    while population.generation_counter < generation_stop {
+    while population.generation() < generation_stop {
         // Hand out the next weights to try, then score, in place, every specimen still tuning.
         // High score needs to represent a better fitness.
         population.exploitation();
         population
-            .species
+            .species_mut()
             .par_iter_mut()
             .filter(|specimen| !specimen.is_tuned())
             .for_each(|specimen| specimen.fitness = compute_specimen_score(specimen, &train_imgs, &train_labels));
@@ -164,32 +159,32 @@ fn train_model(md: &MnistDataset) {
         }
 
         // Every specimen has finished tuning: log the settled scores, then take the structure step.
-        let scores: Vec<f32> = population.species.iter().map(|s| s.fitness).filter(|f| !f.is_nan()).collect();
+        let scores: Vec<f32> = population.species().iter().map(|s| s.fitness).filter(|f| !f.is_nan()).collect();
         if !scores.is_empty() {
             let best = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
             let worst = scores.iter().cloned().fold(f32::INFINITY, f32::min);
             let mean: f32 = scores.iter().sum::<f32>() / scores.len() as f32;
             println!(
                 "[{:>5}], \t{:.6} , \t{:.6}, \t{:.6}",
-                population.generation_counter, best, mean, worst,
+                population.generation(), best, mean, worst,
             );
         }
 
-        let before = population.generation_counter;
+        let before = population.generation();
         population.evolve();
-        if population.generation_counter == before {
+        if population.generation() == before {
             eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
             std::process::exit(1);
         }
 
         // Save right after evolve(): every specimen then holds its best weights.
-        if population.generation_counter % 10 == 0 {
+        if population.generation().is_multiple_of(10) {
             population
-                .save_to_file(&format!(
-                    "tmp/mnist/mnist_population_save_{:04}.postcard",
-                    population.generation_counter
+                .save_to_file(format!(
+                    "tmp/mnist/mnist_population_save_{:04}.flpg",
+                    population.generation()
                 ))
-                .unwrap_or_else(|_| panic!("Fail to save MNIST's Population."));
+                .expect("Fail to save MNIST's Population");
         }
     }
 }
@@ -207,11 +202,11 @@ fn print_mnist_img(j: usize, mnist: &MnistDataset) {
             .map(|x| *x as u8)
             .collect::<Vec<u8>>()
     );
-    for i in 0..ROWS * COLS {
-        if i % COLS == 0 {
-            println!();
+    for row in mnist.train_imgs[j].chunks(COLS) {
+        println!();
+        for pixel in row {
+            print!("{:>4}", pixel);
         }
-        print!("{:>4}", mnist.train_imgs[j][i]);
     }
     println!();
 }

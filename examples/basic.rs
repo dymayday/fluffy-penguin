@@ -1,7 +1,4 @@
-extern crate fluffy_penguin;
-extern crate rayon;
-use fluffy_penguin::genetic_algorithm::individual::Specimen;
-use fluffy_penguin::genetic_algorithm::Population;
+use fluffy_penguin::genetic_algorithm::{Population, Specimen};
 use rayon::prelude::*;
 
 fn init_population(population_size: usize, input_size: usize, output_size: usize) -> Population<f32> {
@@ -10,8 +7,8 @@ fn init_population(population_size: usize, input_size: usize, output_size: usize
 
 /// non-linear problem
 fn model_to_fit(a: f32, b: f32) -> f32 {
-    assert!(a >= -1. && a <= 1.);
-    assert!(b >= -1. && b <= 1.);
+    assert!((-1. ..=1.).contains(&a));
+    assert!((-1. ..=1.).contains(&b));
     (a.powf(2.) + b.powf(2.)).abs() / 2_f32
 }
 
@@ -80,7 +77,7 @@ fn test_exploitation_correctness_on_basic_equation() {
 
         // Score, in place, every specimen still tuning. High fitness is better.
         let errors: Vec<f32> = population
-            .species
+            .species_mut()
             .par_iter_mut()
             .filter(|specimen| !specimen.is_tuned())
             .map(|specimen| {
@@ -103,27 +100,33 @@ fn test_exploitation_correctness_on_basic_equation() {
 
         if population.is_tuned() {
             for &i in &noted {
-                let stop = population.species[i].tuning_stop().expect("tuned");
+                let stop = population.species()[i].tuning_stop().expect("tuned");
                 *stops.entry(format!("{:?}", stop)).or_insert(0) += 1;
             }
 
-            let before = population.generation_counter;
+            let before = population.generation();
             population.evolve();
-            if population.generation_counter == before {
+            if population.generation() == before {
                 eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
                 std::process::exit(1);
             }
             generation += 1;
-            noted = (0..population.species.len()).filter(|&i| !population.species[i].is_tuned()).collect();
+            noted = population
+                .species()
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.is_tuned())
+                .map(|(i, _)| i)
+                .collect();
 
-            let best = &population.species[0];
-            let lengths: Vec<usize> = population.species.iter().map(|s| s.ann.genome.len()).collect();
+            let best = &population.species()[0];
+            let lengths: Vec<usize> = population.species().iter().map(|s| s.ann().genome().len()).collect();
             println!(
                 "gen {:>4} best_fitness {:.6} best_error {:.6} best_len {} mean_len {:.1} max_len {} scores {} total_scores {} ms {:.0}",
                 generation,
                 best.fitness,
                 -best.fitness,
-                best.ann.genome.len(),
+                best.ann().genome().len(),
                 lengths.iter().sum::<usize>() as f32 / lengths.len() as f32,
                 lengths.iter().max().unwrap(),
                 generation_scores,
@@ -147,7 +150,7 @@ fn test_exploitation_correctness_on_basic_equation() {
         }
     }
 
-    let final_error = -population.species[0].fitness;
+    let final_error = -population.species()[0].fitness;
     // 100 x MSE of the best specimen.
     println!("final best_error {:.6}", final_error);
     for (checkpoint, value) in checkpoints.iter().zip(&at_checkpoint) {
@@ -157,12 +160,12 @@ fn test_exploitation_correctness_on_basic_equation() {
     println!(
         "total_scores {} final_len {} wall_s {:.2}",
         total_scores,
-        population.species[0].ann.genome.len(),
+        population.species()[0].ann().genome().len(),
         run_start.elapsed().as_secs_f64()
     );
 
     let first_error = -first_best.expect("at least one generation ran");
-    if !(final_error < first_error) {
+    if final_error.is_nan() || final_error >= first_error {
         eprintln!(
             "gate failed: final best_error {:.6} did not improve over gen 1 {:.6}",
             final_error, first_error
@@ -174,14 +177,15 @@ fn test_exploitation_correctness_on_basic_equation() {
         println!("Exporting viusalisation...");
 
         population.sort_species_by_fitness();
-        population.species.reverse();
+        population.species_mut().reverse();
 
-        population.render("tmp/basic/", false, false);
+        population
+            .render("tmp/basic/", false, false)
+            .expect("Fail to render the population");
     }
 }
 
 
 fn main() {
     test_exploitation_correctness_on_basic_equation();
-    // basic();
 }
