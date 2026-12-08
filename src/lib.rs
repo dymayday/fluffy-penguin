@@ -12,6 +12,7 @@ extern crate tokio_threadpool;
 extern crate serde_derive;
 extern crate bincode;
 extern crate fnv;
+extern crate nalgebra;
 
 pub mod activation;
 pub mod cge;

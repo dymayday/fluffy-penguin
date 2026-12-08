@@ -1,3 +1,4 @@
+mod cmaes;
 pub mod individual;
 mod mutation;
 mod population;
