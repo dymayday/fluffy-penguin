@@ -167,7 +167,8 @@ impl Population<f32> {
     /// Seeds keep their tuning state; children start fresh. Does nothing but settle when fewer
     /// than 2 specimens exist or none is scored.
     pub fn evolve(&mut self) {
-        self.species.iter_mut().for_each(|s| s.settle());
+        let cap = self.max_tuning_steps;
+        self.species.iter_mut().for_each(|s| s.settle(cap));
         let size = self.species.len();
         if size < 2 || self.species.iter().all(|s| s.fitness.is_nan()) {
             return;
@@ -658,6 +659,10 @@ mod tests {
     #[test]
     fn constant_fitness_never_grows_seeds() {
         let mut population = pop(20, 4, 2);
+        // Too short for any convergence stop or trigger 1, so pruning stays out of this structure-search
+        // check: under constant scores every prune is accepted, and merged seeds would let longer
+        // children into their slots.
+        population.set_max_tuning_steps(10);
         let mut previous: Option<Vec<usize>> = None;
         for _ in 0..300 {
             population.exploitation();
@@ -789,7 +794,7 @@ mod tests {
             }
         }
         // Settle the last tries, so every fitness is an accepted one.
-        population.species.iter_mut().for_each(|s| s.settle());
+        population.species.iter_mut().for_each(|s| s.settle(DEFAULT_MAX_TUNING_STEPS));
 
         assert_eq!(population.species.iter().map(|s| s.ann.topology_key()).collect::<Vec<_>>(), keys);
         let final_best = best(&population);

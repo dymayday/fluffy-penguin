@@ -1,7 +1,8 @@
 use crate::cge::{Network, NEW_GENE_SIGMA};
-use crate::genetic_algorithm::cmaes::{Cmaes, TuningStop};
+use crate::genetic_algorithm::cmaes::{Cmaes, PruneCandidate, TuningStop};
 use crate::genetic_algorithm::mutation::StructuralMutation;
 use rand::{seq::SliceRandom, thread_rng, Rng};
+use std::ops::Range;
 use std::process;
 
 
@@ -33,10 +34,33 @@ pub(crate) enum Phase<T> {
     Fresh,
     /// The as-built weights were handed out for scoring; they are the starting point.
     AsIs(Vec<T>),
-    /// CMA-ES is tuning from `start`.
-    Tuning { start: Vec<T>, tuner: Box<Cmaes> },
+    /// CMA-ES is tuning from `start`; `pending` is a pruning attempt waiting for its probe's score.
+    Tuning { start: Vec<T>, tuner: Box<Cmaes>, pending: Option<Box<PendingPrune>> },
     /// Tuning ended (the tuner is dropped).
     Tuned { stop: TuningStop, steps: usize },
+}
+
+
+/// A pruning attempt (Siebel, Bötel and Sommer 2009, §IV): the pruned network is out for scoring.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PendingPrune {
+    /// The network before the removal, put back if the probe is rejected.
+    original: Network<f32>,
+    /// The removed genome positions, which are also the removed CMA-ES coordinates.
+    removed: Range<usize>,
+    candidate: PruneCandidate,
+}
+
+
+/// Whether a pruning probe scoring `probe` is kept, against the specimen's best `best` before it: at
+/// most 0.1% of |best| lower (the paper's 0.1% rule, applied to the best). In `f64`, so that extreme
+/// scores can't overflow; `ẽ ≥ b` first, for `b = +∞`.
+fn accepts(best: f32, probe: f32) -> bool {
+    if probe.is_nan() {
+        return false;
+    }
+    let (b, e) = (f64::from(best), f64::from(probe));
+    e >= b || e >= b - 0.001 * b.abs()
 }
 
 impl<T> Default for Phase<T> {
@@ -51,6 +75,8 @@ impl<T> Default for Phase<T> {
 pub(crate) enum Awaiting {
     AsIs,
     Candidate(usize),
+    /// The pruned network of the pending pruning attempt.
+    PruneProbe,
 }
 
 
@@ -154,9 +180,10 @@ impl Specimen<f32> {
     }
 
 
-    /// Records any pending score, then puts the best weights back (called by `evolve()`). A
-    /// stopped tuner finishes; an interrupted step resumes at the next `exploit`.
-    pub(crate) fn settle(&mut self) {
+    /// Records any pending score (and decides a pending pruning probe), then puts the best weights
+    /// back (called by `evolve()` with the tuning cap). A stopped tuner finishes, unless a pruning
+    /// attempt qualifies: it is handed out at the next `exploit`, like an interrupted step.
+    pub(crate) fn settle(&mut self, max_steps: usize) {
         match self.phase {
             Phase::Fresh => {}
             Phase::Tuned { .. } => self.fitness = self.best_fitness(),
@@ -167,8 +194,8 @@ impl Specimen<f32> {
                     _ => None,
                 };
                 match stopped {
-                    Some(stop) => self.finish(stop),
-                    None => self.show_best(),
+                    Some(stop) if !self.attempt_qualifies(max_steps) => self.finish(stop),
+                    _ => self.show_best(),
                 }
             }
         }
@@ -182,6 +209,10 @@ impl Specimen<f32> {
             Some(awaiting) => awaiting,
             None => return,
         };
+        if awaiting == Awaiting::PruneProbe {
+            self.resolve_probe();
+            return;
+        }
         let fitness = self.fitness;
         if !fitness.is_nan() && self.best.as_ref().map_or(true, |(_, best)| fitness > *best) {
             self.best = Some((self.weights(), fitness));
@@ -197,12 +228,98 @@ impl Specimen<f32> {
     fn start_tuning(&mut self, start: Vec<f32>) {
         let mean: Vec<f64> = start.iter().map(|&w| f64::from(w)).collect();
         let stds = vec![f64::from(NEW_GENE_SIGMA); mean.len()];
-        self.phase = Phase::Tuning { start, tuner: Box::new(Cmaes::new(&mean, &stds)) };
+        self.phase = Phase::Tuning { start, tuner: Box::new(Cmaes::new(&mean, &stds)), pending: None };
     }
 
 
-    /// Hands out the tuner's next candidate, or finishes: a rule that fired wins over the cap.
+    /// Whether a pruning attempt can be made now: one is due (see `Cmaes::attempt_due`), none is
+    /// pending, there is a best to judge it against, and the genome has a prunable gene.
+    fn attempt_qualifies(&self, max_steps: usize) -> bool {
+        match &self.phase {
+            Phase::Tuning { tuner, pending: None, .. } => {
+                tuner.attempt_due(max_steps) && self.best.is_some() && self.ann.prunable().contains(&true)
+            }
+            _ => false,
+        }
+    }
+
+
+    /// Hands out the pruned network of the tuner's candidate (its shifted weights, the gene removed)
+    /// and keeps the current network aside. `false`, changing nothing, if there is no candidate.
+    fn hand_out_probe(&mut self) -> bool {
+        let (tuner, pending) = match &mut self.phase {
+            Phase::Tuning { tuner, pending, .. } => (tuner, pending),
+            _ => return false,
+        };
+        let candidate = match tuner.prune_candidate(&self.ann.prunable()) {
+            Some(candidate) => candidate,
+            None => return false,
+        };
+        let mut trial = self.ann.clone();
+        for (node, &w) in trial.genome.iter_mut().zip(candidate.mean.iter()) {
+            node.w = w as f32;
+        }
+        let (pruned, removed) = match trial.pruned(candidate.coordinate) {
+            Some(pruned) => pruned,
+            None => return false,
+        };
+        tuner.prune_due = false;
+        let original = std::mem::replace(&mut self.ann, pruned);
+        *pending = Some(Box::new(PendingPrune { original, removed, candidate }));
+        self.awaiting = Some(Awaiting::PruneProbe);
+        self.fitness = f32::NAN;
+        true
+    }
+
+
+    /// Decides the pending pruning probe, against the best from before it. Accepted: the pruned
+    /// network stays, becomes the best, and tuning continues on it in place. Rejected: the network
+    /// goes back, and a stopped tuner finishes.
+    fn resolve_probe(&mut self) {
+        let accepted = accepts(self.best_fitness(), self.fitness);
+        let (pending, stop) = match &mut self.phase {
+            Phase::Tuning { pending, tuner, .. } => (pending.take(), tuner.stop),
+            _ => (None, None),
+        };
+        let pending = match pending {
+            Some(pending) => *pending,
+            None => return,
+        };
+        if accepted {
+            let weights = self.weights();
+            self.best = Some((weights.clone(), self.fitness));
+            if let Phase::Tuning { start, tuner, .. } = &mut self.phase {
+                *start = weights;
+                tuner.remove(pending.removed, &pending.candidate);
+            }
+        } else {
+            self.ann = pending.original;
+            if let Some(stop) = stop {
+                self.finish(stop);
+            }
+        }
+    }
+
+
+    /// Hands out a pruning probe when an attempt qualifies, else the tuner's next candidate, or
+    /// finishes: a rule that fired wins over the cap.
     fn next_candidate<R: Rng>(&mut self, max_steps: usize, rng: &mut R) {
+        if self.attempt_qualifies(max_steps) {
+            if self.hand_out_probe() {
+                return;
+            }
+            let stop = match &mut self.phase {
+                Phase::Tuning { tuner, .. } => {
+                    tuner.prune_due = false;
+                    tuner.stop
+                }
+                _ => None,
+            };
+            if let Some(stop) = stop {
+                self.finish(stop);
+                return;
+            }
+        }
         let tuner = match &mut self.phase {
             Phase::Tuning { tuner, .. } => tuner,
             _ => return,
@@ -414,7 +531,7 @@ mod tests {
     use crate::cge::{Allele, Node, Source, TopologyKey};
     use std::collections::BTreeSet;
 
-    use crate::cge::genes::{b, i, jr, n};
+    use crate::cge::genes::{b, i, jr, n, pruning_fixture};
     use crate::genetic_algorithm::cmaes::TuningStop;
     use crate::genetic_algorithm::population::DEFAULT_MAX_TUNING_STEPS;
     use nalgebra::{DMatrix, DVector};
@@ -498,9 +615,23 @@ mod tests {
         with_weights(s, &[0.5, 0.8, -0.3, 0.6, 0.4, -0.7, 0.1])
     }
 
-    /// −Σ(w_i − t_i)², read straight from the genome.
+    /// −Σ(w − t)², pairing `t[0]` with the Neuron and `t[1 + label]` with `Input { label }`. A gene
+    /// that is gone (pruned) scores against weight 0.
     fn distance_score(t: &'static [f32]) -> impl Fn(&mut Specimen<f32>) -> f32 {
-        move |s: &mut Specimen<f32>| -s.ann.genome.iter().zip(t).map(|(n, t)| (n.w - t).powi(2)).sum::<f32>()
+        move |s: &mut Specimen<f32>| {
+            let weight = |k: usize| {
+                s.ann
+                    .genome
+                    .iter()
+                    .find(|g| match g.allele {
+                        Allele::Neuron { .. } => k == 0,
+                        Allele::Input { label } => k == 1 + label,
+                        _ => false,
+                    })
+                    .map_or(0.0, |g| g.w)
+            };
+            -t.iter().enumerate().map(|(k, t)| (weight(k) - t).powi(2)).sum::<f32>()
+        }
     }
 
     const TARGET: [f32; 4] = [0.5, -0.25, 0.75, 0.1];
@@ -528,6 +659,9 @@ mod tests {
     fn scores_pair_with_candidates() {
         let mut s = four_weights();
         let score = distance_score(&TARGET);
+        let mut unpruned = four_weights();
+        let positional = -unpruned.ann.genome.iter().zip(TARGET.iter()).map(|(n, t)| (n.w - t).powi(2)).sum::<f32>();
+        assert_eq!(score(&mut unpruned), positional, "pairing by allele is the old positional score");
         tune(&mut s, &score, 200, &mut StdRng::seed_from_u64(2));
         assert!(s.fitness > -1e-6, "best {} after {} steps ({:?})", s.fitness, steps_of(&s), s.tuning_stop());
         assert!(steps_of(&s) <= 200);
@@ -556,24 +690,45 @@ mod tests {
 
     #[test]
     fn best_and_settled_fitness_never_decrease() {
+        // Pruning may lower the best by up to 0.1% per accepted prune, per the spec; an accepted prune
+        // is seen as the stored best's weight vector getting shorter.
         let mut s = minimal();
         let mut rng = StdRng::seed_from_u64(3);
         let (mut best, mut settled) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+        let mut len = s.ann.genome.len();
+        let (mut pruned_since_best, mut pruned_since_settled) = (false, false);
         let mut cycle = 0;
         while !s.is_tuned() && cycle < 3_000 {
             s.exploit_with(DEFAULT_MAX_TUNING_STEPS, &mut rng);
             if !s.is_tuned() {
                 s.fitness = basic_score(&mut s);
             }
-            if let Some((_, f)) = &s.best {
-                assert!(*f >= best, "best went from {} to {}", best, f);
+            if let Some((w, f)) = &s.best {
+                if w.len() < len {
+                    len = w.len();
+                    pruned_since_best = true;
+                    pruned_since_settled = true;
+                }
+                let ok = if pruned_since_best { accepts(best, *f) } else { *f >= best };
+                assert!(ok, "best went from {} to {} (pruned: {})", best, f, pruned_since_best);
                 best = *f;
+                pruned_since_best = false;
             }
             cycle += 1;
             if cycle % 25 == 0 {
-                s.settle();
-                assert!(s.fitness >= settled, "settled fitness went from {} to {}", settled, s.fitness);
+                s.settle(DEFAULT_MAX_TUNING_STEPS);
+                // A probe can be accepted inside settle().
+                if let Some((w, _)) = &s.best {
+                    if w.len() < len {
+                        len = w.len();
+                        pruned_since_best = true;
+                        pruned_since_settled = true;
+                    }
+                }
+                let ok = if pruned_since_settled { accepts(settled, s.fitness) } else { s.fitness >= settled };
+                assert!(ok, "settled fitness went from {} to {} (pruned: {})", settled, s.fitness, pruned_since_settled);
                 settled = s.fitness;
+                pruned_since_settled = false;
             }
         }
     }
@@ -606,7 +761,7 @@ mod tests {
             s.fitness = f32::NEG_INFINITY;
         }
         // The step's last score is recorded by settle(), and it makes the empty-step rule fire.
-        s.settle();
+        s.settle(100);
         assert!(s.is_tuned());
         assert_eq!(s.tuning_stop(), Some(TuningStop::EmptyStep));
         assert_eq!(s.fitness, -1.0);
@@ -627,6 +782,7 @@ mod tests {
             let first = basic_score(&mut child);
             assert_eq!(first, parent.fitness, "seed {}: the new bias starts at weight 0", seed);
             child.fitness = first;
+            let start_len = child.ann.genome.len();
             tune(&mut child, basic_score, DEFAULT_MAX_TUNING_STEPS, &mut rng);
 
             let (stop, steps) = (child.tuning_stop(), steps_of(&child));
@@ -637,8 +793,12 @@ mod tests {
                 report
             );
             assert!(steps <= 3_000, "{}", report);
-            // Sanity only: this holds by construction.
-            assert!(child.fitness >= parent.fitness, "{}", report);
+            // Holds by construction, except that pruning may lower the best by up to 0.1% per accepted
+            // prune, per the spec; each prune removes at least one gene.
+            let k = (start_len - child.ann.genome.len()) as i32;
+            let parent_fitness = f64::from(parent.fitness);
+            let floor = parent_fitness - parent_fitness.abs() * (1.001_f64.powi(k) - 1.0);
+            assert!(f64::from(child.fitness) >= floor, "{} ({} genes removed)", report, k);
         }
     }
 
@@ -652,7 +812,7 @@ mod tests {
         s.exploit_with(200, &mut rng);
         assert_eq!(s.fitness, best_fitness);
         s.fitness = 1e9;
-        s.settle();
+        s.settle(200);
         assert_eq!(s.fitness, best_fitness);
         assert_eq!(weights(&s), best_weights);
     }
@@ -739,7 +899,7 @@ mod tests {
         let mut s = four_weights();
         let built = weights(&s);
         s.fitness = 1.0;
-        s.settle();
+        s.settle(100);
         assert_eq!(s.fitness, 1.0);
         assert_eq!(weights(&s), built);
         assert_eq!(s.phase, Phase::Fresh);
@@ -788,14 +948,21 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(13);
         let mut first = None;
         let mut best = f32::NEG_INFINITY;
+        let mut len = s.ann.genome.len();
         while !s.is_tuned() {
             s.exploit_with(DEFAULT_MAX_TUNING_STEPS, &mut rng);
             if !s.is_tuned() {
                 s.fitness = score(&mut s);
                 first.get_or_insert(s.fitness);
             }
-            if let Some((_, f)) = &s.best {
-                assert!(*f >= best);
+            if let Some((w, f)) = &s.best {
+                // Pruning may lower the best by up to 0.1% per accepted prune, per the spec.
+                if w.len() < len {
+                    len = w.len();
+                    assert!(accepts(best, *f), "pruned best went from {} to {}", best, f);
+                } else {
+                    assert!(*f >= best, "best went from {} to {}", best, f);
+                }
                 best = *f;
             }
         }
@@ -1090,6 +1257,425 @@ mod tests {
             }
             assert!(child.ann.is_valid());
         }
+    }
+
+    const CAP: usize = DEFAULT_MAX_TUNING_STEPS;
+
+    /// Exploits with `CAP` and scores every hand-out with `score` until the specimen awaits its step's
+    /// last candidate (Candidate(λ−1)), then applies `f` to the tuner. The caller scores that last
+    /// candidate; the next exploit_with/settle completes the step (steps + 1, updates + 1) and sees the
+    /// change at the step boundary, so "steps == CAP" there means `f` sets `steps = CAP − 1`.
+    fn at_boundary(s: &mut Specimen<f32>, rng: &mut StdRng, score: impl Fn(&mut Specimen<f32>) -> f32, f: impl FnOnce(&mut Cmaes)) {
+        loop {
+            s.exploit_with(CAP, rng);
+            assert!(!s.is_tuned(), "tuned before reaching a step boundary");
+            if let Phase::Tuning { tuner, .. } = &s.phase {
+                if s.awaiting == Some(Awaiting::Candidate(tuner.lambda - 1)) {
+                    break;
+                }
+            }
+            s.fitness = score(s);
+        }
+        f(tuner(s));
+    }
+
+    /// By genome length only: 3 genes → −3.0, 2 genes → −3.0015 (a loss inside the 0.1% band), else −10.
+    fn band_score(s: &mut Specimen<f32>) -> f32 {
+        match s.ann.genome.len() {
+            3 => -3.0,
+            2 => -3.0015,
+            _ => -10.0,
+        }
+    }
+
+    /// Like `band_score`, but 2 genes → −4.0 (outside the band).
+    fn reject_score(s: &mut Specimen<f32>) -> f32 {
+        match s.ann.genome.len() {
+            3 => -3.0,
+            2 => -4.0,
+            _ => -10.0,
+        }
+    }
+
+    /// `minimal()` with both inputs fed the same a, target a² on `basic_score`'s 100 midpoints, fitness
+    /// −100·MSE: only w_I0 + w_I1 matters, and the best can't reach 0.
+    fn redundant_score(s: &mut Specimen<f32>) -> f32 {
+        let mut sum = 0.0;
+        for k in 0..100 {
+            let a = (k as f32 + 0.5) * 0.02 - 1.0;
+            s.update_input(&[a, a]);
+            let out = s.evaluate()[0];
+            sum += (a * a - out).powi(2);
+        }
+        -100.0 * sum / 100.0
+    }
+
+    /// minimal() with a probe handed out after a due trigger-1 attempt, scoring with `score`.
+    fn probing(score: impl Fn(&mut Specimen<f32>) -> f32 + Copy, seed: u64) -> (Specimen<f32>, StdRng) {
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(seed);
+        at_boundary(&mut s, &mut rng, score, |t| t.prune_due = true);
+        s.fitness = score(&mut s);
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe), "precondition: a probe is pending");
+        (s, rng)
+    }
+
+    #[test]
+    fn acceptance_threshold() {
+        let (inf, max) = (f32::INFINITY, f32::MAX);
+        for &(best, probe, accepted) in &[
+            (-1.0, -1.0009, true),
+            (-1.0, -1.0011, false),
+            (50.0, 49.96, true),
+            (50.0, 49.94, false),
+            (0.0, 0.0, true),
+            (0.0, -1e-9, false),
+            (inf, inf, true),
+            (inf, max, false),
+            (-inf, -1e30, true),
+            (-max, -inf, false),
+        ] {
+            assert_eq!(accepts(best, probe), accepted, "best {} probe {}", best, probe);
+        }
+        for &best in &[-1.0, 0.0, 50.0, inf, -inf] {
+            assert!(!accepts(best, f32::NAN), "NaN probe against {}", best);
+        }
+    }
+
+    #[test]
+    fn due_attempt_hands_out_pruned_network() {
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(31);
+        at_boundary(&mut s, &mut rng, band_score, |t| t.prune_due = true);
+        s.fitness = band_score(&mut s);
+        let lambda = tuner(&mut s).lambda;
+        let mut control = tuner(&mut s).clone();
+        let ann = s.ann.clone();
+        control.tell(lambda - 1, Some(3.0));
+        control.prune_due = false;
+
+        s.exploit_with(CAP, &mut rng);
+
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe));
+        assert_eq!(*tuner(&mut s), control, "the tuner is the completed step's, untouched by the probe");
+        let expected = control.prune_candidate(&ann.prunable()).expect("a candidate");
+        let mut trial = ann.clone();
+        for (node, &w) in trial.genome.iter_mut().zip(expected.mean.iter()) {
+            node.w = w as f32;
+        }
+        let (pruned, _) = trial.pruned(expected.coordinate).expect("prunable");
+        assert_eq!(s.ann.genome, pruned.genome);
+    }
+
+    #[test]
+    fn accepted_probe_keeps_pruned_network() {
+        let (mut s, mut rng) = probing(band_score, 32);
+        let steps = tuner(&mut s).steps;
+        let probe_weights = weights(&s);
+        s.fitness = band_score(&mut s);
+        assert_eq!(s.fitness, -3.0015);
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.best, Some((probe_weights.clone(), -3.0015)));
+        {
+            let t = tuner(&mut s);
+            assert_eq!((t.n, t.steps, t.stop), (2, steps, None));
+        }
+        assert_eq!(s.awaiting, Some(Awaiting::Candidate(0)));
+        s.settle(CAP);
+        assert_eq!(weights(&s), probe_weights);
+        assert_eq!(s.fitness, -3.0015);
+        assert_eq!(band_score(&mut s), s.fitness, "the kept network earns its cached score");
+
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(33);
+        at_boundary(&mut s, &mut rng, band_score, |t| {
+            t.stop = Some(TuningStop::TolFun);
+            t.updates = 100;
+        });
+        s.fitness = band_score(&mut s);
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe), "a stop-time probe");
+        s.fitness = band_score(&mut s);
+        s.exploit_with(CAP, &mut rng);
+        assert!(!s.is_tuned(), "accepted at a stop, the specimen is tuning again");
+        assert_eq!(tuner(&mut s).stop, None);
+    }
+
+    #[test]
+    fn rejected_probe_restores_network() {
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(34);
+        at_boundary(&mut s, &mut rng, reject_score, |t| t.prune_due = true);
+        s.fitness = reject_score(&mut s);
+        let original = s.ann.clone();
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe));
+        let best = s.best.clone();
+        let mut control = tuner(&mut s).clone();
+        let mut rng_clone = rng.clone();
+        s.fitness = reject_score(&mut s);
+        assert_eq!(s.fitness, -4.0);
+        s.record();
+        assert_eq!(s.ann, original);
+        assert_eq!(s.best, best);
+        s.exploit_with(CAP, &mut rng);
+        let (k, x) = control.ask(&mut rng_clone).expect("not stopped");
+        assert_eq!(k, 0);
+        assert_eq!(s.awaiting, Some(Awaiting::Candidate(0)));
+        assert_eq!(weights(&s), x.iter().map(|&v| v as f32).collect::<Vec<f32>>(), "as if no attempt had been made");
+
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(35);
+        at_boundary(&mut s, &mut rng, reject_score, |t| {
+            t.stop = Some(TuningStop::TolX);
+            t.updates = 100;
+        });
+        s.fitness = reject_score(&mut s);
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe));
+        s.fitness = reject_score(&mut s);
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.tuning_stop(), Some(TuningStop::TolX));
+        assert_eq!(s.ann.genome.len(), 3, "the original structure");
+        assert_eq!(weights(&s), s.best.clone().expect("scored").0);
+    }
+
+    #[test]
+    fn attempts_follow_the_stop() {
+        use TuningStop::*;
+        let run = |seed: u64, f: &dyn Fn(&mut Cmaes)| {
+            let mut s = minimal();
+            let mut rng = StdRng::seed_from_u64(seed);
+            at_boundary(&mut s, &mut rng, band_score, |t| f(t));
+            s.fitness = band_score(&mut s);
+            s.exploit_with(CAP, &mut rng);
+            s
+        };
+        for &stop in &[Numerical, EmptyStep, ConditionCov, TolFun, TolX, Stagnation, Cap] {
+            let s = run(36, &|t: &mut Cmaes| {
+                t.stop = Some(stop);
+                t.updates = 100;
+            });
+            let qualifies = matches!(stop, TolFun | TolX | Stagnation | ConditionCov);
+            assert_eq!(s.awaiting == Some(Awaiting::PruneProbe), qualifies, "{:?}", stop);
+            if !qualifies {
+                assert_eq!(s.tuning_stop(), Some(stop));
+            }
+        }
+
+        let s = run(37, &|t: &mut Cmaes| {
+            t.stop = Some(TolFun);
+            t.updates = 100;
+            t.steps = CAP - 1;
+        });
+        assert_eq!((s.tuning_stop(), s.awaiting), (Some(TolFun), None), "the cap wins over a qualifying stop");
+        let s = run(38, &|t: &mut Cmaes| {
+            t.prune_due = true;
+            t.steps = CAP - 1;
+        });
+        assert_eq!((s.tuning_stop(), s.awaiting), (Some(Cap), None), "the cap wins over trigger 1");
+        let s = run(39, &|t: &mut Cmaes| {
+            t.stop = Some(TolFun);
+            t.updates = 100;
+            t.fresh_from = 100;
+            t.prune_due = true;
+        });
+        assert_eq!((s.tuning_stop(), s.awaiting), (Some(TolFun), None), "no fresh evidence");
+    }
+
+    #[test]
+    fn fresh_evidence_counts_updates() {
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(40);
+        let mut cycles = 0;
+        while !s.is_tuned() {
+            s.exploit_with(CAP, &mut rng);
+            assert_ne!(s.awaiting, Some(Awaiting::PruneProbe), "cycle {}", cycles);
+            if !s.is_tuned() {
+                s.fitness = match s.awaiting {
+                    Some(Awaiting::AsIs) | Some(Awaiting::Candidate(0)) => -1.0,
+                    _ => f32::NAN,
+                };
+            }
+            cycles += 1;
+            assert!(cycles < 100_000, "never tuned");
+        }
+        assert_eq!(s.tuning_stop(), Some(TuningStop::TolFun));
+    }
+
+    #[test]
+    fn settle_resolves_and_defers() {
+        let (mut s, _) = probing(band_score, 41);
+        let probe_weights = weights(&s);
+        s.fitness = band_score(&mut s);
+        s.settle(CAP);
+        assert_eq!((s.ann.genome.len(), weights(&s), s.fitness), (2, probe_weights.clone(), -3.0015));
+        assert_eq!(s.best, Some((probe_weights, -3.0015)));
+        assert!(!s.is_tuned());
+
+        let (mut s, _) = probing(reject_score, 42);
+        let best = s.best.clone().expect("scored");
+        s.fitness = reject_score(&mut s);
+        s.settle(CAP);
+        assert_eq!(s.ann.genome.len(), 3, "the original structure");
+        assert_eq!((weights(&s), s.fitness), (best.0.clone(), best.1), "with best's weights");
+        assert_eq!(s.best, Some(best));
+
+        for (seed, f) in vec![
+            (43, Box::new(|t: &mut Cmaes| {
+                t.stop = Some(TuningStop::TolFun);
+                t.updates = 100;
+            }) as Box<dyn Fn(&mut Cmaes)>),
+            (44, Box::new(|t: &mut Cmaes| t.prune_due = true)),
+        ] {
+            let mut s = minimal();
+            let mut rng = StdRng::seed_from_u64(seed);
+            at_boundary(&mut s, &mut rng, band_score, |t| f(t));
+            s.fitness = band_score(&mut s);
+            s.settle(CAP);
+            assert!(!s.is_tuned(), "seed {}: the attempt is deferred", seed);
+            assert_eq!(s.fitness, s.best.clone().expect("scored").1, "seed {}: the best is shown", seed);
+            s.exploit_with(CAP, &mut rng);
+            assert_eq!(s.awaiting, Some(Awaiting::PruneProbe), "seed {}", seed);
+        }
+
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(45);
+        at_boundary(&mut s, &mut rng, band_score, |t| {
+            t.stop = Some(TuningStop::TolFun);
+            t.updates = 100;
+            t.steps = CAP - 1;
+        });
+        s.fitness = band_score(&mut s);
+        s.settle(CAP);
+        assert_eq!(s.tuning_stop(), Some(TuningStop::TolFun), "a stop at the cap finishes");
+
+        let mut s = Specimen::new(1, 1);
+        let mut rng = StdRng::seed_from_u64(46);
+        at_boundary(&mut s, &mut rng, band_score, |t| {
+            t.stop = Some(TuningStop::TolFun);
+            t.updates = 100;
+        });
+        assert!(!s.ann.prunable().contains(&true), "precondition: N0[I0] has nothing prunable");
+        s.fitness = band_score(&mut s);
+        s.settle(CAP);
+        assert_eq!(s.tuning_stop(), Some(TuningStop::TolFun), "nothing prunable finishes");
+
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(47);
+        at_boundary(&mut s, &mut rng, band_score, |t| {
+            t.stop = Some(TuningStop::TolFun);
+            t.updates = 100;
+        });
+        s.best = None;
+        s.fitness = f32::NAN;
+        s.settle(CAP);
+        assert_eq!(s.tuning_stop(), Some(TuningStop::TolFun), "no best finishes");
+        assert!(s.best.is_none());
+    }
+
+    #[test]
+    fn lowered_cap_cancels_a_deferred_attempt() {
+        let mut s = minimal();
+        let mut rng = StdRng::seed_from_u64(48);
+        at_boundary(&mut s, &mut rng, band_score, |t| {
+            t.stop = Some(TuningStop::TolFun);
+            t.updates = 100;
+        });
+        s.fitness = band_score(&mut s);
+        s.settle(10_000);
+        assert!(!s.is_tuned(), "precondition: deferred");
+        let steps = tuner(&mut s).steps;
+        s.exploit_with(steps, &mut rng);
+        assert_eq!((s.tuning_stop(), s.awaiting), (Some(TuningStop::TolFun), None));
+    }
+
+    #[test]
+    fn saved_mid_probe_reloads_valid() {
+        let (s, _) = probing(band_score, 49);
+        let path = std::env::temp_dir().join("fp_saved_mid_probe.bc");
+        let path = path.to_str().expect("a UTF-8 temp path");
+        s.save_to_file(path);
+        let mut loaded = Specimen::load_from_file(path);
+        std::fs::remove_file(path).unwrap();
+        assert!(loaded.ann.is_valid());
+        assert_eq!(loaded.ann.genome, s.ann.genome, "the probe's network");
+        assert_eq!(loaded.phase, Phase::Fresh);
+        assert!(loaded.fitness.is_nan());
+        loaded.exploit_with(CAP, &mut StdRng::seed_from_u64(50));
+        assert_eq!(loaded.awaiting, Some(Awaiting::AsIs));
+    }
+
+    #[test]
+    fn prunes_redundant_inputs() {
+        // Seeds pinned: in a scratch run, seeds 1 and 2 stop by Stagnation and their probes lose 0.32%
+        // and 1.45% (the chosen axis also moves weights that matter), so the rule rightly rejects them.
+        for &seed in &[3_u64, 5, 7] {
+            let mut s = minimal();
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut last: Option<(usize, f32)> = None;
+            let mut pre: Option<f32> = None;
+            let mut cycles = 0;
+            while !s.is_tuned() {
+                s.exploit_with(CAP, &mut rng);
+                if let Some((w, f)) = &s.best {
+                    if let Some((len, previous)) = last {
+                        if w.len() < len && pre.is_none() {
+                            pre = Some(previous);
+                        }
+                    }
+                    last = Some((w.len(), *f));
+                }
+                if !s.is_tuned() {
+                    s.fitness = redundant_score(&mut s);
+                }
+                cycles += 1;
+                assert!(cycles < 2_000_000, "never tuned");
+            }
+            let report = format!("seed {}: {:?} after {} steps, {} genes, best {}, pre {:?}", seed, s.tuning_stop(), steps_of(&s), s.ann.genome.len(), s.fitness, pre);
+            assert_eq!(s.ann.genome.len(), 2, "{}", report);
+            assert!(accepts(pre.expect("a prune was accepted"), s.fitness), "{}", report);
+        }
+    }
+
+    #[test]
+    fn pruning_keeps_networks_valid() {
+        let mut with_fixture = Specimen::new(2, 1);
+        with_fixture.ann = pruning_fixture();
+        let fixtures = vec![("pruning_fixture", with_fixture), ("hidden", hidden()), ("minimal", minimal())];
+        let (mut probes, mut accepted) = (0, 0);
+        for (name, fixture) in &fixtures {
+            for seed in 1..=3 {
+                let mut s = fixture.clone();
+                let mut rng = StdRng::seed_from_u64(seed);
+                let mut len = s.ann.genome.len();
+                let mut cycles = 0;
+                while !s.is_tuned() {
+                    s.exploit_with(2_000, &mut rng);
+                    let report = format!("{} seed {} cycle {}: {:?}", name, seed, cycles, s.ann.genome);
+                    assert!(s.ann.is_valid(), "{}", report);
+                    let roots: Vec<usize> = s.ann.parse().expect("valid").iter().filter(|n| n.parent.is_none()).map(|n| n.id).collect();
+                    assert_eq!(roots, vec![0], "{}", report);
+                    assert!(steps_of(&s) <= 2_000, "{}", report);
+                    if s.awaiting == Some(Awaiting::PruneProbe) {
+                        probes += 1;
+                    }
+                    if let Some((w, _)) = &s.best {
+                        if w.len() < len {
+                            len = w.len();
+                            accepted += 1;
+                        }
+                    }
+                    if !s.is_tuned() {
+                        s.fitness = basic_score(&mut s);
+                    }
+                    cycles += 1;
+                }
+            }
+        }
+        println!("pruning_keeps_networks_valid: {} probes, {} accepted", probes, accepted);
+        assert!(probes >= 1, "no probe was ever handed out");
     }
 
     #[test]
