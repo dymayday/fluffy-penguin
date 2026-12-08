@@ -95,37 +95,6 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
 }
 
 
-fn _test_exploitation() {
-    println!("Test Exploitation phase.");
-
-    let specimen_origin: Specimen<f32> = Specimen::new_from_example();
-    let mut specimen_mutated: Specimen<f32> = Specimen::new_from_example();
-
-    // let mut specimen_origin: Specimen<f32> = Specimen::new(16, 9);
-    // let mut specimen_mutated: Specimen<f32> = specimen_origin.clone();
-
-    for i in 0..30 {
-        specimen_mutated.parametric_mutation();
-        let mutated_genome = &specimen_mutated.ann.genome;
-
-        println!("Generation {:>3}         ####################################################################", i+1);
-        for (origin, mutated) in specimen_origin.ann.genome.iter().zip(mutated_genome) {
-            println!(
-                " origin: w = {:<15} , sigma = {:<30}",
-                origin.w, origin.sigma
-            );
-            println!(
-                "mutated: w = {:<15} , sigma = {:<30}",
-                mutated.w, mutated.sigma
-            );
-            println!("");
-        }
-
-        println!("                       ####################################################################\n");
-    }
-}
-
-
 /// Test all available mutation on the example ANN from the research papers.
 fn _test_specimen_mutation(
     pretty_print: bool,
@@ -494,7 +463,6 @@ fn main() {
         (false, true, false, false);
     // _dev_population(pretty_print, visualize, print_weights);
 
-    // _test_exploitation();
     // _test_specimen_mutation(pretty_print, visualize, print_weights);
     // _test_crossover();
     // _test_population_crossover(pretty_print, visualize, print_weights);

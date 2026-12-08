@@ -15,6 +15,8 @@ const DEFAULT_CROSSOVER_RATE: f32 = 0.5;
 /// Attempts at a child with a new structure, then as many mutation-only attempts, before the
 /// last one is kept anyway.
 const CHILD_TRIES: usize = 10;
+/// Default cap on a specimen's CMA-ES steps (the 2008 EANT2 chapter's "few fevals" setting).
+pub(crate) const DEFAULT_MAX_TUNING_STEPS: usize = 10_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Population<T> {
@@ -28,6 +30,8 @@ pub struct Population<T> {
     lambda: usize,
     /// Probability that a child comes from crossover.
     crossover_rate: f32,
+    /// Cap on each specimen's CMA-ES steps.
+    max_tuning_steps: usize,
 }
 
 
@@ -61,6 +65,7 @@ impl Population<f32> {
             nn_id: 0,
             lambda,
             crossover_rate: DEFAULT_CROSSOVER_RATE,
+            max_tuning_steps: DEFAULT_MAX_TUNING_STEPS,
         };
         population.reset_counters();
         population
@@ -130,13 +135,29 @@ impl Population<f32> {
     }
 
 
-    /// Weight tuning, one (1+1) step per specimen: keeps or reverts the last try depending on its
-    /// score, clears the recurrent state, then proposes new weights. Score every specimen after
-    /// each call, with scores that stay comparable from one call to the next.
+    /// One CMA-ES tuning cycle per specimen: records the score of the weights it handed out last,
+    /// then hands out the next weights to try (fitness NaN) or finishes. Score every specimen that
+    /// isn't tuned after each call, with scores that stay comparable from one call to the next.
     pub fn exploitation(&mut self) {
+        let cap = self.max_tuning_steps;
         for specimen in &mut self.species {
-            specimen.exploit();
+            specimen.exploit(cap);
         }
+    }
+
+
+    /// Whether every specimen's weight tuning has ended: the moment to call `evolve()`.
+    pub fn is_tuned(&self) -> bool {
+        self.species.iter().all(Specimen::is_tuned)
+    }
+
+
+    /// Sets the cap on each specimen's CMA-ES steps (default 10,000). Lowering it takes effect at
+    /// the next `exploitation()`; raising it doesn't restart finished tuning.
+    pub fn set_max_tuning_steps(&mut self, steps: usize) -> &mut Self {
+        assert!(steps >= 1, "max tuning steps should be >= 1.");
+        self.max_tuning_steps = steps;
+        self
     }
 
 
@@ -339,6 +360,8 @@ mod tests {
     use super::*;
     use crate::cge::genes::{b, i, jr, n};
     use crate::cge::{Allele, Network, Node};
+    use crate::genetic_algorithm::cmaes::TuningStop;
+    use crate::genetic_algorithm::individual::Phase;
     use std::collections::HashMap;
 
     fn pop(size: usize, inputs: usize, outputs: usize) -> Population<f32> {
@@ -377,8 +400,8 @@ mod tests {
         vec![n(0, 1, 2, 0), i(0, 2), n(id, gin, 1, 1), i(0, gin + 1)]
     }
 
-    fn params(s: &Specimen<f32>) -> Vec<(f32, f32)> {
-        s.ann.genome.iter().map(|n| (n.w, n.sigma)).collect()
+    fn weights(s: &Specimen<f32>) -> Vec<f32> {
+        s.ann.genome.iter().map(|n| n.w).collect()
     }
 
     fn dirty(s: &mut Specimen<f32>) {
@@ -464,12 +487,10 @@ mod tests {
         let s = &mut population.species[0];
         s.ann.genome.iter_mut().for_each(|n| n.w = 0.5);
         s.fitness = 1.0;
-        s.settle();
-        let (accepted, key) = (params(s), s.ann.topology_key());
-        for node in s.ann.genome.iter_mut() {
-            node.w += 0.5;
-            node.sigma = 0.3;
-        }
+        let (accepted, key) = (weights(s), s.ann.topology_key());
+        // The as-is score becomes the best, and a candidate is handed out.
+        s.exploit(DEFAULT_MAX_TUNING_STEPS);
+        assert_ne!(weights(s), accepted);
         s.fitness = 0.5;
         dirty(s);
 
@@ -478,7 +499,7 @@ mod tests {
         assert_eq!(population.species.len(), 1);
         let s = &population.species[0];
         assert_eq!(s.ann.topology_key(), key);
-        assert_eq!(params(s), accepted);
+        assert_eq!(weights(s), accepted);
         assert_eq!(s.fitness, 1.0);
         assert!(all_clean(&population));
         assert_eq!(population.generation_counter, 0);
@@ -661,26 +682,26 @@ mod tests {
         score_all(&mut population, 1.0);
         population.evolve();
         let seeds = seed_count(&population);
-        let snapshot: Vec<_> = population.species[..seeds].iter().map(params).collect();
+        let snapshot: Vec<_> = population.species[..seeds].iter().map(weights).collect();
 
         population.exploitation();
         for (s, accepted) in population.species[..seeds].iter().zip(&snapshot) {
             assert!(s.fitness.is_nan());
-            assert!(&params(s) != accepted, "no proposal was made");
+            assert!(&weights(s) != accepted, "no proposal was made");
         }
         population.evolve();
 
         for (s, accepted) in population.species[..seeds].iter().zip(&snapshot) {
-            assert_eq!(&params(s), accepted);
+            assert_eq!(&weights(s), accepted);
             assert_eq!(s.fitness, 1.0);
         }
     }
 
     #[test]
     fn wide_network_evolves() {
+        // Structure operators only: networks this wide are never tuned.
         let mut population = pop(4, 784, 10);
         for _ in 0..3 {
-            population.exploitation();
             score_all(&mut population, 0.0);
             let before = max_len(&population);
             population.evolve();
@@ -777,6 +798,40 @@ mod tests {
             first_best,
             final_best
         );
+    }
+
+    #[test]
+    fn cap_stops_after_exactly_three_steps() {
+        let mut population = pop(4, 2, 1);
+        population.set_max_tuning_steps(3);
+        while !population.is_tuned() {
+            population.exploitation();
+            for s in population.species.iter_mut().filter(|s| !s.is_tuned()) {
+                s.fitness = -weights(s).iter().map(|w| w * w).sum::<f32>();
+            }
+        }
+        for s in &population.species {
+            assert_eq!(s.phase, Phase::Tuned { stop: TuningStop::Cap, steps: 3 });
+        }
+
+        // A rule that fires on the cap's last step wins over the cap.
+        let mut population = pop(4, 2, 1);
+        population.set_max_tuning_steps(1);
+        while !population.is_tuned() {
+            population.exploitation();
+            for s in population.species.iter_mut().filter(|s| !s.is_tuned()) {
+                s.fitness = f32::NEG_INFINITY;
+            }
+        }
+        for s in &population.species {
+            assert_eq!(s.phase, Phase::Tuned { stop: TuningStop::EmptyStep, steps: 1 });
+        }
+    }
+
+    #[test]
+    #[should_panic]
+    fn max_tuning_steps_zero_panics() {
+        pop(2, 1, 1).set_max_tuning_steps(0);
     }
 
     #[test]

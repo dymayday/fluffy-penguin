@@ -320,7 +320,8 @@ impl Cmaes {
 
 
     /// Decomposes the current `C` now, without counting as an update. Returns the condition
-    /// number. On failure nothing changes.
+    /// number. On failure nothing changes. Pruning (project 3) calls it after editing `C`.
+    #[allow(dead_code)]
     pub(crate) fn refresh_eigen(&mut self) -> Result<f64, TuningStop> {
         let (c, b, eigenvalues) = decompose(&self.c, self.n)?;
         self.c = c;
