@@ -186,7 +186,7 @@ fn train_model(md: &MnistDataset) {
         if population.generation_counter % 10 == 0 {
             population
                 .save_to_file(&format!(
-                    "tmp/mnist/mnist_population_save_{:04}.bc",
+                    "tmp/mnist/mnist_population_save_{:04}.postcard",
                     population.generation_counter
                 ))
                 .unwrap_or_else(|_| panic!("Fail to save MNIST's Population."));

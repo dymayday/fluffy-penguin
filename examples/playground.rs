@@ -6,7 +6,7 @@ extern crate rand;
 use fluffy_penguin::cge::Network;
 use fluffy_penguin::genetic_algorithm::individual::Specimen;
 use fluffy_penguin::genetic_algorithm::Population;
-use rand::{thread_rng, Rng};
+use rand::RngExt;
 use std::fs;
 use std::path::Path;
 // use std::process::Command;
@@ -18,7 +18,7 @@ use std::path::Path;
 fn _dev_variation_operator() {
     let rnd_vec: Vec<f32> = vec![1_f32; 16]
         .iter()
-        .map(|_| thread_rng().gen_range(-999_f32, 100_f32))
+        .map(|_| rand::rng().random_range(-999_f32..100_f32))
         .collect();
     println!("Random input vector = {:?}", rnd_vec);
     let mut panda_net: Network<f32> = Network::new_simple(rnd_vec.len(), 9);
@@ -371,7 +371,7 @@ fn _test_population_selection(
             population.exploitation();
             // Score every specimen still tuning (exploitation() leaves its fitness NaN).
             for specimen in population.species.iter_mut().filter(|s| !s.is_tuned()) {
-                specimen.fitness = thread_rng().gen_range(0_i32, 101_i32) as f32;
+                specimen.fitness = rand::rng().random_range(0_i32..101_i32) as f32;
             }
             if population.is_tuned() {
                 let before = population.generation_counter;
@@ -404,11 +404,11 @@ fn _test_population_selection(
 // /// To concentrate on a bug fix we need to focus on specimens that do fuckup instead of waiting for
 // /// a random bug to appear.
 // fn _test_on_defective_specimens() {
-//     let father: Specimen<f32> = Specimen::load_from_file("tmp/father.bc");
-//     let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother.bc");
+//     let father: Specimen<f32> = Specimen::load_from_file("tmp/father.postcard");
+//     let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother.postcard");
 //
-//     // let father: Specimen<f32> = Specimen::load_from_file("tmp/father-father.bc");
-//     // let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother-mother.bc");
+//     // let father: Specimen<f32> = Specimen::load_from_file("tmp/father-father.postcard");
+//     // let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother-mother.postcard");
 //
 //     println!("Failed Father's Grand-Father:");
 //     Network::pretty_print(&father.parents[0].ann.genome);
@@ -439,8 +439,8 @@ fn _test_population_selection(
 //
 //
 // fn _test_crossover3_on_defective_specimens() {
-//     let father: Specimen<f32> = Specimen::load_from_file("tmp/father.bc");
-//     // let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother.bc");
+//     let father: Specimen<f32> = Specimen::load_from_file("tmp/father.postcard");
+//     // let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother.postcard");
 //
 //     println!("Failed Father's Grand-Father:");
 //     Network::pretty_print(&father.parents[0].ann.genome);

@@ -3,7 +3,7 @@
 use crate::cge::{Allele, TopologyKey};
 use crate::error::*;
 use crate::genetic_algorithm::individual::Specimen;
-use rand::{seq::index, seq::SliceRandom, thread_rng, Rng};
+use rand::{seq::index, seq::IndexedRandom, RngExt};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
@@ -259,8 +259,8 @@ impl Population<f32> {
     /// A child of the seeds: a crossover of two of them with probability `crossover_rate`,
     /// otherwise (or if that crossover is rejected) one seed with one structural mutation.
     fn make_child(&mut self, seeds: &[Specimen<f32>], crossover_rate: f32) -> Specimen<f32> {
-        let mut rng = thread_rng();
-        if seeds.len() >= 2 && rng.gen_bool(f64::from(crossover_rate)) {
+        let mut rng = rand::rng();
+        if seeds.len() >= 2 && rng.random_bool(f64::from(crossover_rate)) {
             let pair = index::sample(&mut rng, seeds.len(), 2);
             if let Some(child) = Population::crossover_child(&seeds[pair.index(0)], &seeds[pair.index(1)]) {
                 return child;
@@ -289,70 +289,43 @@ impl Population<f32> {
     /// Visualisation of the artificial neural network of each specimen of our population with
     /// GraphViz.
     pub fn render(&self, root_path: &str, print_jumper: bool, print_weights: bool) {
-        use futures::future::{lazy, Future};
-        use tokio_threadpool::Builder;
-        // use std::time::Duration;
         use std::path::Path;
+        use std::thread;
 
-        let pool = Builder::new()
-            .pool_size(EXPORT_CPU_COUNT)
-            // .keep_alive(Some(Duration::from_secs(30))) // Time out handler. We don't currently need it.
-            .build();
+        let chunk = self.species.len().div_ceil(EXPORT_CPU_COUNT).max(1);
 
-        // Specimen rendering are done in parallele using a thread pool.
-        for (i, specimen) in self.species.iter().map(Specimen::offspring_of).enumerate() {
-            let file_name: String =
-                format!("Specimen_{:03}_g{:0>4}.dot", i, self.generation_counter);
-            let file_path = Path::new(root_path).join(&file_name);
-            let file_path: String = file_path.to_string_lossy().to_string();
-
-            pool.spawn(lazy(move || {
-                match specimen.render(
-                    &file_path,
-                    &format!("Specimen_{:03}", i),
-                    print_jumper,
-                    print_weights,
-                ) {
-                    Some(_) => Ok(()),
-                    None => panic!("Fail to render Specimen {}.", i),
-                }
-            }));
-        }
-
-        pool.shutdown()
-            .wait()
-            .expect("Fail to shutdown the thread pool.");
+        // Specimen rendering is done in parallel, at most EXPORT_CPU_COUNT threads.
+        thread::scope(|scope| {
+            for (c, specimens) in self.species.chunks(chunk).enumerate() {
+                scope.spawn(move || {
+                    for (i, specimen) in (c * chunk..).zip(specimens) {
+                        let file_name = format!("Specimen_{:03}_g{:0>4}.dot", i, self.generation_counter);
+                        let file_path = Path::new(root_path).join(&file_name).to_string_lossy().to_string();
+                        specimen
+                            .render(&file_path, &format!("Specimen_{:03}", i), print_jumper, print_weights)
+                            .unwrap_or_else(|| panic!("Fail to render Specimen {}.", i));
+                    }
+                });
+            }
+        });
     }
 
 
-    /// Save a Population to a file using 'Bincode' serialization
-    /// https://github.com/TyOverby/bincode
+    /// Save a Population to a file using Postcard serialization.
     pub fn save_to_file(&self, file_name: &str) -> GenResult<()> {
-        use crate::utils::create_parent_directory;
-        use bincode::serialize_into;
-        use std::fs::File;
-        use std::io::BufWriter;
-
-
-        create_parent_directory(file_name)?;
-
-        let stream = BufWriter::new(File::create(file_name)?);
-        serialize_into(stream, &self)?;
-
+        crate::utils::create_parent_directory(file_name)?;
+        std::fs::write(file_name, postcard::to_stdvec(self)?)?;
         Ok(())
     }
 
 
-    /// Load a Specimen from a Bincode file.
-    /// https://github.com/TyOverby/bincode
+    /// Load a Population from a Postcard file.
     pub fn load_from_file(file_name: &str) -> GenResult<Self> {
-        use bincode::deserialize_from;
-        use std::fs::File;
-        use std::io::BufReader;
-
-        let stream = BufReader::new(File::open(file_name)?);
-
-        Ok(deserialize_from(stream)?)
+        // Leftover bytes mean a different or corrupt file (e.g. a pre-0.3 bincode save).
+        match postcard::take_from_bytes(&std::fs::read(file_name)?)? {
+            (population, []) => Ok(population),
+            _ => Err(postcard::Error::DeserializeBadEncoding.into()),
+        }
     }
 }
 

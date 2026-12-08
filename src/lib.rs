@@ -4,13 +4,12 @@
 //! that are unnecessary. I find it very cool and powerful and I invit you to learn more about this
 //! beautiful peace of art =].
 
-extern crate futures;
 extern crate rand;
+extern crate rand_distr;
 extern crate serde;
-extern crate tokio_threadpool;
 #[macro_use]
 extern crate serde_derive;
-extern crate bincode;
+extern crate postcard;
 extern crate fnv;
 extern crate nalgebra;
 

@@ -1,22 +1,21 @@
 [package]
 name = "fluffy-penguin"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["meidhy <dymayday@gmail.com>"]
 edition = "2018"
 
 [dependencies]
-rand = "0.6.0"
-tokio-threadpool = "0.1.13"
-futures = "0.1.16"
-serde = "1.0.90"
-serde_derive = "1.0.90"
-bincode = "1.1.3"
-fnv = "1.0.6"
+rand = "0.10"
+rand_distr = "0.6"
+serde = "1.0.229"
+serde_derive = "1.0.229"
+postcard = { version = "1.2", default-features = false, features = ["use-std"] }
+fnv = "1.0.7"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Only the examples run things in parallel.
-rayon = "1.0.3"
+rayon = "1.12"
 vision = "0.0.2"
 rulinalg = "0.4.2"
 
