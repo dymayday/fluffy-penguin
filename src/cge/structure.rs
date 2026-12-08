@@ -7,6 +7,7 @@ use rand::{seq::SliceRandom, thread_rng};
 #[cfg(test)]
 use rand::Rng;
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 
 /// One Neuron of a parsed genome.
@@ -439,6 +440,62 @@ impl Network<f32> {
     }
 
 
+    /// Which genes pruning may remove, one entry per gene (all `false` if the genome doesn't parse): a
+    /// direct input of a Neuron with at least 2 inputs that is either not a Neuron (Input, Bias or
+    /// jumper), or a hidden Neuron whose sub-genome no jumper outside it reads. Removing such a gene
+    /// is the same as setting its weight to 0.
+    pub(crate) fn prunable(&self) -> Vec<bool> {
+        let mut mask = vec![false; self.genome.len()];
+        let parsed = match self.parse() {
+            Some(parsed) => parsed,
+            None => return mask,
+        };
+        let by_id: FnvHashMap<usize, &ParsedNeuron> = parsed.iter().map(|n| (n.id, n)).collect();
+        let jumpers: Vec<(usize, usize)> = parsed
+            .iter()
+            .flat_map(|t| t.inputs.iter())
+            .filter_map(|&(position, source)| match source {
+                Source::Forward(s) | Source::Recurrent(s) => Some((position, s)),
+                _ => None,
+            })
+            .collect();
+        for target in parsed.iter().filter(|t| t.inputs.len() >= 2) {
+            for &(position, source) in &target.inputs {
+                mask[position] = match source {
+                    Source::Neuron(id) => {
+                        let hidden = by_id[&id];
+                        let inside = |p: usize| p >= hidden.index && p < hidden.end;
+                        !jumpers.iter().any(|&(p, s)| !inside(p) && by_id.get(&s).map_or(false, |n| inside(n.index)))
+                    }
+                    _ => true,
+                };
+            }
+        }
+        mask
+    }
+
+
+    /// This network without prunable gene `index` (and, for a hidden Neuron, its whole sub-genome),
+    /// with the removed genome range. `None` if the gene isn't prunable.
+    pub(crate) fn pruned(&self, index: usize) -> Option<(Network<f32>, Range<usize>)> {
+        if !self.prunable().get(index).copied().unwrap_or(false) {
+            return None;
+        }
+        let parsed = self.parse()?;
+        let parent = parsed.iter().find(|t| t.inputs.iter().any(|&(p, _)| p == index))?.index;
+        let end = parsed.iter().find(|h| h.index == index).map_or(index + 1, |h| h.end);
+        let mut network = self.clone();
+        network.genome[parent].iota += 1;
+        network.genome.drain(index..end);
+        network.update();
+        if network.is_valid() {
+            Some((network, index..end))
+        } else {
+            None
+        }
+    }
+
+
     /// Adds a Bias with weight 0 to a random Neuron that has none. Returns the new gin.
     pub(crate) fn add_bias(&mut self, gin: usize) -> Option<usize> {
         let parsed = self.parse()?;
@@ -498,7 +555,25 @@ impl Network<f32> {
 #[cfg(test)]
 pub(crate) mod genes {
     //! Short gene constructors for test fixtures. Weights are 1.0.
+    use crate::cge::network::Network;
     use crate::cge::node::{Allele::*, Node, INPUT_NODE_DEPTH_VALUE};
+
+    /// N0[I0, B, N1[I1, JR(2), JR(1)], N2[I0], N3[N4[I1]], JF(4)] with 2 inputs and 1 output: N1 is
+    /// prunable even though a jumper inside it reads it (JR(1)); N2 is read by the JR outside it; N3 is
+    /// blocked only because its descendant N4 is read by the JF outside it.
+    pub fn pruning_fixture() -> Network<f32> {
+        Network::from_genome(
+            vec![
+                n(0, 1, 6, 0), i(0, 2), b(3),
+                n(1, 4, 3, 1), i(1, 5), jr(2, 6, 2), jr(1, 13, 2),
+                n(2, 7, 1, 1), i(0, 8),
+                n(3, 9, 1, 1), n(4, 10, 1, 2), i(1, 11),
+                jf(4, 12, 1),
+            ],
+            2,
+            1,
+        )
+    }
 
     /// A Neuron with `inputs` direct inputs.
     pub fn n(id: usize, gin: usize, inputs: i32, depth: u16) -> Node<f32> {
@@ -871,5 +946,55 @@ mod tests {
         assert!(network.genome.iter().any(|g| g.gin == 17 && g.allele == crate::cge::Allele::JumpForward { source_id: 2 }));
         // Now every connection is saturated.
         assert_eq!(network.add_connection(17), None);
+    }
+
+    #[test]
+    fn prunable_mask_follows_the_rules() {
+        let network = pruning_fixture();
+        assert!(network.is_valid());
+        assert_eq!(
+            network.prunable(),
+            vec![false, true, true, true, true, true, true, false, false, false, false, false, true]
+        );
+    }
+
+    /// Five successive outputs on fixed inputs, from the network's current state.
+    fn outputs(network: &Network<f32>) -> Vec<Vec<f32>> {
+        let mut network = network.clone();
+        network.update_input(&[0.3, -0.7]);
+        (0..5).map(|_| network.evaluate().expect("valid")).collect()
+    }
+
+    #[test]
+    fn pruned_equals_zero_weight() {
+        let mut networks = vec![pruning_fixture()];
+        networks.extend((0..20).map(|_| Network::grown(2, 2).0));
+        for mut network in networks {
+            for (k, node) in network.genome.iter_mut().enumerate() {
+                node.w = 0.1 * (k as f32 + 1.0) * if k % 2 == 0 { 1.0 } else { -1.0 };
+            }
+            let mask = network.prunable();
+            let parsed = network.parse().expect("valid");
+            for (index, &prunable) in mask.iter().enumerate() {
+                let report = format!("index {} of {:?}", index, network.genome);
+                if !prunable {
+                    assert!(network.pruned(index).is_none(), "{}", report);
+                    continue;
+                }
+                let (pruned, range) = network.pruned(index).expect(&report);
+                assert!(pruned.is_valid(), "{}", report);
+                let end = match parsed.iter().find(|p| p.index == index) {
+                    Some(neuron) => neuron.end,
+                    None => index + 1,
+                };
+                assert_eq!(range, index..end, "{}", report);
+                let genes = |genome: &[Node<f32>]| genome.iter().map(|g| (g.allele.clone(), g.gin, g.w)).collect::<Vec<_>>();
+                let kept: Vec<Node<f32>> = network.genome.iter().enumerate().filter(|(k, _)| !range.contains(k)).map(|(_, g)| g.clone()).collect();
+                assert_eq!(genes(&pruned.genome), genes(&kept), "{}", report);
+                let mut zeroed = network.clone();
+                zeroed.genome[index].w = 0.0;
+                assert_eq!(outputs(&pruned), outputs(&zeroed), "{}", report);
+            }
+        }
     }
 }
