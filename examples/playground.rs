@@ -1,484 +1,153 @@
 //! This example will actually be used during the dev process.
 
-extern crate fluffy_penguin;
-extern crate rand;
-
-use fluffy_penguin::cge::Network;
-use fluffy_penguin::genetic_algorithm::individual::Specimen;
-use fluffy_penguin::genetic_algorithm::Population;
+use fluffy_penguin::cge::{Allele, Network, Node};
+use fluffy_penguin::genetic_algorithm::{Population, Specimen};
 use rand::RngExt;
-use std::fs;
-use std::path::Path;
-// use std::process::Command;
 
-
-/// Dev purpose: this function test the different implementation of the available variation operators:
-/// * Structural Mutation
-/// * parametric Mutation
-fn _dev_variation_operator() {
-    let rnd_vec: Vec<f32> = vec![1_f32; 16]
-        .iter()
-        .map(|_| rand::rng().random_range(-999_f32..100_f32))
-        .collect();
-    println!("Random input vector = {:?}", rnd_vec);
-    let mut panda_net: Network<f32> = Network::new_simple(rnd_vec.len(), 9);
-    panda_net.update_input(&rnd_vec);
-
-    println!("Evaluated panda_net output = {:?}", panda_net.evaluate());
-    println!("");
+/// Prints a genome as three aligned rows: node kinds, global innovation numbers, and weights.
+fn pretty_print(genome: &[Node<f32>]) {
+    let kinds: String = genome.iter().map(|n| format!("{n:^9}")).collect();
+    let gins: String = genome.iter().map(|n| format!("{:^9}", n.gin())).collect();
+    let weights: String = genome.iter().map(|n| format!("{:^9.3}", n.weight())).collect();
+    println!("{kinds}\n{gins}\n{weights}");
 }
 
+/// Dev purpose: evaluates a fresh network on a random input vector.
+fn _dev_network() {
+    let input: Vec<f32> = (0..16)
+        .map(|_| rand::rng().random_range(-999_f32..100_f32))
+        .collect();
+    println!("Random input vector = {input:?}");
+    let mut net: Network<f32> = Network::new(input.len(), 9);
+    net.update_input(&input);
+    println!("Evaluated network output = {:?}", net.evaluate());
+    println!();
+}
 
-/// Test learning rate and weight mutation.
-fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, print_weights: bool) {
+/// Runs a few structure generations on a constant input, printing every specimen's genome.
+fn _dev_population(pretty: bool, visualize: bool, print_jumper: bool, print_weights: bool) {
     println!("@_dev_population:");
 
-    let population_size: usize = 10;
+    let input_vector = [1.0_f32; 2];
+    let mut pop: Population<f32> = Population::new(10, 2, 1);
 
-    // let input_size: usize = 5;
-    // let output_size: usize = 3;
-
-    let structural_mutation_size: usize = 30;
-
-    // let input_vector: Vec<f32> = vec![1.0; input_size];
-    // let mut pop: Population<f32> = Population::new(
-    //     population_size,
-    //     input_size,
-    //     output_size,
-    //     mutation_probability,
-    // );
-
-    let input_vector: Vec<f32> = vec![1.0; 2];
-    let mut pop: Population<f32> = Population::new_from_example(population_size);
-
-    let mut gen: u32 = 0;
-    for _ in 0..structural_mutation_size {
-        for i in 0..pop.species.len() {
-            let specimen: &mut Specimen<f32> = &mut pop.species[i];
-
-            // if visualize {
-            //     // let file_name: &str = &format!("examples/Gen{:03}_speciment{:02}.dot", gen, i);
-            //     let file_name: &str = &format!("examples/Speciment{:02}_Gen{:03}.dot", i, gen);
-            //     specimen.render(file_name, "", print_weights);
-            // }
-
-            println!("Gen{:03}: speciment{:02}", gen, i);
-            if pretty_print {
-                Network::pretty_print(&specimen.ann.genome);
+    for _ in 0..30 {
+        let generation = pop.generation();
+        for (i, specimen) in pop.species_mut().iter_mut().enumerate() {
+            println!("Gen{generation:03}: specimen{i:02}");
+            if pretty {
+                pretty_print(specimen.ann().genome());
             }
-            specimen.ann.update_input(&input_vector);
+            specimen.update_input(&input_vector);
             let output = specimen.evaluate();
-            println!("Out: {:?}", output);
-            println!("");
+            println!("Out: {output:?}\n");
             // evolve() only ranks scored specimens.
             specimen.fitness = output[0];
         }
 
         if visualize {
-            pop.render("examples/", print_jumper, print_weights);
+            pop.render("examples/", print_jumper, print_weights)
+                .expect("Fail to render the population");
         }
 
         // Tune every specimen's weights until each one stops, scoring only those still tuning.
         while !pop.is_tuned() {
-            gen += 1;
             pop.exploitation();
-            for specimen in pop.species.iter_mut().filter(|s| !s.is_tuned()) {
-                specimen.ann.update_input(&input_vector);
+            for specimen in pop.species_mut().iter_mut().filter(|s| !s.is_tuned()) {
+                specimen.update_input(&input_vector);
                 specimen.fitness = specimen.evaluate()[0];
             }
         }
 
-        let before = pop.generation_counter;
-        pop.evolve();
-        if pop.generation_counter == before {
-            eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
-            std::process::exit(1);
-        }
-        gen += 1;
+        evolve_or_exit(&mut pop);
     }
 }
 
-
-/// Test all available mutation on the example ANN from the research papers.
-fn _test_specimen_mutation(
-    pretty_print: bool,
-    export: bool,
-    print_jumper: bool,
-    print_weights: bool,
-) {
-    println!(
-        "\n{:^120}",
-        "------------------------------------------------------------\n"
-    );
-    println!("@_test_specimen_mutation:");
-
-    // Example ANN has 2 inputs and 1 output.
-    let nbi: usize = 2;
-    let mut specimen_origin: Specimen<f32> = Specimen::new_from_example();
-    // Counters start above the example genome's gins (up to 13) and Neuron ids (up to 3).
-    let mut gin: usize = 13;
-    let mut nn_id: usize = 4;
-
-    // let nbi: usize = 16;
-    // let mut specimen_origin: Specimen<f32> = Specimen::new(nbi, 9);
-    // let mut gin: usize = specimen_origin.input_size * specimen_origin.output_size;
-
-    let mut specimen_mutated: Specimen<f32> = specimen_origin.clone();
-
-    let input_vector: Vec<f32> = vec![1_f32; nbi];
-
-    {
-        if export {
-            let file_name: &str = "examples/0rigin.dot";
-            let graph_name: &str = "origin";
-            // export_visu(&specimen_origin, file_name, graph_name);
-            specimen_origin.render(file_name, graph_name, print_jumper, print_weights);
-        }
-
-        // println!("");
-        specimen_origin.ann.update_input(&input_vector);
-        // println!("*Origin: out = {:?}", specimen_origin.ann.evaluate());
-        println!("\nOrigin:");
-        // specimen_origin.ann.pretty_print();
-        if pretty_print {
-            Network::pretty_print(&specimen_origin.ann.genome);
-        }
-        println!("Output = {:?}\n", specimen_origin.evaluate());
-    }
-
-    let generation_size: usize = 20;
-
-    let mut spec_vec: Vec<Specimen<f32>> = Vec::with_capacity(generation_size);
-
-    for i in 0..generation_size {
-        let (gin_tmp, nn_id_tmp) = specimen_mutated.structural_mutation(gin, nn_id);
-        gin = gin_tmp;
-        nn_id = nn_id_tmp;
-
-        {
-            if export {
-                let file_name: &str = &format!("examples/mutated_{:03}.dot", i);
-                let graph_name: &str = "mutated";
-                // export_visu(&specimen_mutated, file_name, graph_name);
-                specimen_mutated.render(file_name, graph_name, print_jumper, print_weights);
-            }
-        }
-
-        specimen_mutated.ann.update_input(&input_vector);
-
-        println!("\n>> Gen {:>3}: creation", i);
-        if pretty_print {
-            Network::pretty_print(&specimen_mutated.ann.genome);
-        }
-
-        spec_vec.push(specimen_mutated.clone());
-        specimen_mutated = specimen_mutated.clone();
-        println!("Output = {:?}\n", specimen_mutated.ann.evaluate());
-
-        println!(
-            "\n{:^120}",
-            "------------------------------------------------------------\n"
-        );
-    }
-}
-
-
-/// Test crossover operation between specimens.
-fn _test_crossover() {
-    println!();
-
-    let nbi: usize = 2;
-    let input_vector: Vec<f32> = vec![1_f32; nbi];
-
-    let mut sp1: Specimen<f32> = Specimen::new_from_example();
-    let mut sp2: Specimen<f32> = Specimen::new(2, 1);
-
-    let n1: Network<f32> = Network::_build_parent1_from_example();
-    let n2: Network<f32> = Network::_build_parent2_from_example();
-    sp1.ann = n1;
-    sp2.ann = n2;
-
-    println!("Parent 1:");
-    Network::pretty_print(&sp1.ann.genome);
-    println!("Output = {:?}\n", sp1.evaluate());
-
-    println!("Parent 2:");
-    Network::pretty_print(&sp2.ann.genome);
-    println!("Output = {:?}\n", sp2.evaluate());
-
-    // let crossover_specimen = Specimen::crossover(&sp1, &sp2);
-
-    // println!("\n>> Crossover: ");
-    // Network::pretty_print(&crossover_specimen.ann.genome);
-
-    // let crossover_specimen = Specimen::crossover(&sp2, &sp1);
-    // Network::pretty_print(&crossover_specimen.ann.genome);
-
-    // Network::align(&sp1.ann, &sp2.ann);
-
-    let mut offspring: Specimen<f32> = Specimen::crossover(&sp1, &sp2);
-    println!("\n>> Offspring:");
-    Network::pretty_print(&offspring.ann.genome);
-
-    offspring.ann.update_input(&input_vector);
-    println!("Output = {:?}\n", offspring.ann.evaluate());
-}
-
-
-fn _test_population_crossover(
-    pretty_print: bool,
-    export: bool,
-    print_jumper: bool,
-    print_weights: bool,
-) {
-    use fluffy_penguin::cge::Allele;
-    println!();
-
+/// Lists the neuron ids of every offspring across a few `evolve()` calls with constant scores.
+fn _test_population_crossover(pretty: bool) {
     // With 2 specimens, evolve() keeps a single seed and crossover never runs.
-    let population_size: usize = 4;
-    let input_size: usize = 2;
-    let output_size: usize = 1;
+    let mut population: Population<f32> = Population::new(4, 2, 1);
 
-    loop {
-        let mut population: Population<f32> =
-            Population::new(population_size, input_size, output_size);
+    for evolution in 1..=20 {
+        // evolve() only ranks scored specimens.
+        for specimen in population.species_mut() {
+            specimen.fitness = 0.0;
+        }
+        population.evolve();
 
-        println!("{:#^240}", "");
-        println!("{:#^240}", "    Init population:    ");
-        println!("{:#^240}", "");
-        for (i, specimen) in population.species.iter().enumerate() {
-            if pretty_print {
-                println!("Specimen {}", i);
-                Network::pretty_print(&specimen.ann.genome);
-            }
-            if export {
-                let file_name: &str = &format!("examples/specimen-{:03}_aaa.dot", i);
-                let graph_name: &str = "initial";
-                specimen.render(file_name, graph_name, print_jumper, print_weights);
+        println!("\n\t///  Evolution {evolution}  \\\\\\");
+        for (i, offspring) in population.species().iter().enumerate() {
+            let mut neuron_ids: Vec<usize> = offspring
+                .ann()
+                .genome()
+                .iter()
+                .filter_map(|n| match n.allele() {
+                    Allele::Neuron { id } => Some(id),
+                    _ => None,
+                })
+                .collect();
+            neuron_ids.sort_unstable();
+            println!("Offspring {i}: neuron ids = {neuron_ids:?}");
+            if pretty {
+                pretty_print(offspring.ann().genome());
             }
         }
-        println!();
-
-        let structural_mutation_size: usize = 20;
-
-        for smi in 0..structural_mutation_size {
-            // evolve() only ranks scored specimens.
-            for specimen in population.species.iter_mut() {
-                specimen.fitness = 0.0;
-            }
-
-            println!("~~~~~~~~~~~~ After Structural Mutation:");
-            for (i, specimen) in population.species.iter().enumerate() {
-                println!("Specimen {}", i);
-                Network::pretty_print(&specimen.ann.genome);
-            }
-            println!(":After Structural Mutation ~~~~~~~~~~~~");
-            println!("\n");
-
-            population.evolve();
-
-            println!("\n\n\t///  Evolution {}  \\\\\\", smi + 1);
-            for (i, offspring) in population.species.iter().enumerate() {
-                println!("Offspring {}", i);
-
-                let mut neuron_list: Vec<usize> = offspring
-                    .ann
-                    .genome
-                    .iter()
-                    .filter_map(|n| {
-                        if let Allele::Neuron { id } = n.allele {
-                            Some(id)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                neuron_list.sort();
-                println!("Neuron ids = {:?}", neuron_list);
-
-                if pretty_print {
-                    Network::pretty_print(&offspring.ann.genome);
-                }
-                if export {
-                    let file_name: &str =
-                        &format!("examples/specimen-{:03}_evolved-{:03}.dot", i, smi);
-                    let graph_name: &str = "mutated";
-                    // export_visu(&specimen_mutated, file_name, graph_name);
-                    offspring.render(file_name, graph_name, print_jumper, print_weights);
-                }
-            }
-            println!("\t\\\\\\  Evolution {}  ///\n\n", smi + 1);
-            println!();
-        }
-
-        println!("\n\n\n");
     }
 }
 
-
-fn _test_population_selection(
-    pretty_print: bool,
-    export: bool,
-    print_jumper: bool,
-    print_weights: bool,
-) {
-    let population_size: usize = 8;
-    let input_size: usize = 8;
-    let output_size: usize = 9;
-    // Structure generations to run. The scores are random, so no stopping rule would fire for
-    // hundreds of steps on these 81-weight networks: a small tuning cap keeps generations short.
+/// Runs a few generations with random scores and renders the population after each one.
+fn test_population_selection(pretty: bool, print_jumper: bool, print_weights: bool) {
+    // The scores are random, so no stopping rule would fire for hundreds of steps on these
+    // 81-weight networks: a small tuning cap keeps generations short.
     let generations: usize = 8;
-    let max_tuning_steps: usize = 20;
-    let cycle_stop: usize = 1;
-
-    // let mut population: Population<f32> =
-    // Population::new(population_size, input_size, output_size, mutation_probability);
-    // Population::new_from_example(population_size, mutation_probability);
-
+    let mut population: Population<f32> = Population::new(8, 8, 9);
+    population.set_max_tuning_steps(20);
 
     let mut loop_counter: usize = 0;
-    for _ in 0..cycle_stop {
-        let mut file_to_remove: Vec<String> = Vec::with_capacity(population_size);
-        let mut population: Population<f32> =
-            Population::new(population_size, input_size, output_size);
-        population.set_max_tuning_steps(max_tuning_steps);
+    while population.generation() < generations {
+        loop_counter += 1;
+        println!("Loop counter = {loop_counter:>6}");
 
-        while population.generation_counter < generations {
-            loop_counter += 1;
-            println!("Loop counter = {:>6}", loop_counter);
-
-            // println!("Init population:");
-            for i in 0..population.species.len() {
-                let specimen: &Specimen<f32> = &population.species[i];
-
-                if pretty_print {
-                    println!("Specimen {}", i);
-                    Network::pretty_print(&specimen.ann.genome);
-                }
-
-                // if _smi % cycle_per_structure == 0 {
-                //     if export && false {
-                //         let file_name: String = format!("tmp/specimen-{:04}.dot", specimen.fitness);
-                //
-                //         let graph_name: &str = "initial";
-                //         specimen.render(&file_name, graph_name, print_weights);
-                //
-                //         file_to_remove.push(file_name);
-                //     }
-                // }
-            }
-
-            population.exploitation();
-            // Score every specimen still tuning (exploitation() leaves its fitness NaN).
-            for specimen in population.species.iter_mut().filter(|s| !s.is_tuned()) {
-                specimen.fitness = rand::rng().random_range(0_i32..101_i32) as f32;
-            }
-            if population.is_tuned() {
-                let before = population.generation_counter;
-                population.evolve();
-                if population.generation_counter == before {
-                    eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
-                    std::process::exit(1);
-                }
-                population.render("tmp/", print_jumper, print_weights);
+        if pretty {
+            for (i, specimen) in population.species().iter().enumerate() {
+                println!("Specimen {i}");
+                pretty_print(specimen.ann().genome());
             }
         }
 
-        if export && false {
-            file_to_remove.sort();
-            file_to_remove.dedup();
-
-            for file_name in file_to_remove {
-                let file_path = Path::new(&file_name);
-                fs::remove_file(&file_path).expect(&format!("Fail to remove {:?}", file_path));
-
-                // let svg_file_name: String = file_name.replace(".dot", ".svg");
-                // let file_path = Path::new(&svg_file_name);
-                // fs::remove_file(&file_path).expect(&format!("Fail to remove {}", svg_file_name));
-            }
+        population.exploitation();
+        // Score every specimen still tuning (exploitation() leaves its fitness NaN).
+        for specimen in population.species_mut().iter_mut().filter(|s| !s.is_tuned()) {
+            specimen.fitness = rand::rng().random_range(0_i32..101_i32) as f32;
+        }
+        if population.is_tuned() {
+            evolve_or_exit(&mut population);
+            population
+                .render("tmp/", print_jumper, print_weights)
+                .expect("Fail to render the population");
         }
     }
 }
 
-//
-// /// To concentrate on a bug fix we need to focus on specimens that do fuckup instead of waiting for
-// /// a random bug to appear.
-// fn _test_on_defective_specimens() {
-//     let father: Specimen<f32> = Specimen::load_from_file("tmp/father.postcard");
-//     let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother.postcard");
-//
-//     // let father: Specimen<f32> = Specimen::load_from_file("tmp/father-father.postcard");
-//     // let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother-mother.postcard");
-//
-//     println!("Failed Father's Grand-Father:");
-//     Network::pretty_print(&father.parents[0].ann.genome);
-//     println!("Failed Father's Grand-Mother:");
-//     Network::pretty_print(&father.parents[1].ann.genome);
-//     println!("Failed Parent:");
-//     Network::pretty_print(&father.ann.genome);
-//
-//     let father_bis = Specimen::crossover(&father.parents[0], &father.parents[1]);
-//     println!("Father BIS:");
-//     Network::pretty_print(&father_bis.ann.genome);
-//     father_bis.render("tmp/father_bis.dot", "father", false);
-//
-//
-//     // father.render("tmp/father.dot", "father", false);
-//     // mother.render("tmp/mother.dot", "mother", false);
-//     // father.parents[0].render("tmp/father-father.dot", "father_father", false);
-//     // father.parents[1].render("tmp/father-mother.dot", "father_mother", false);
-//     // mother.parents[0].render("tmp/mother-father.dot", "mother_father", false);
-//     // mother.parents[1].render("tmp/mother-mother.dot", "mother_mother", false);
-//
-//
-//     let mut offspring = Specimen::crossover(&father, &mother);
-//     println!("Failed Offspring:");
-//     Network::pretty_print(&offspring.ann.genome);
-//     println!("Offspring is valid ? {}", offspring.ann.is_valid());
-// }
-//
-//
-// fn _test_crossover3_on_defective_specimens() {
-//     let father: Specimen<f32> = Specimen::load_from_file("tmp/father.postcard");
-//     // let mother: Specimen<f32> = Specimen::load_from_file("tmp/mother.postcard");
-//
-//     println!("Failed Father's Grand-Father:");
-//     Network::pretty_print(&father.parents[0].ann.genome);
-//     println!("Failed Father's Grand-Mother:");
-//     Network::pretty_print(&father.parents[1].ann.genome);
-//     println!("Failed Father:");
-//     Network::pretty_print(&father.ann.genome);
-//
-//     // let father_bis = Specimen::crossover(&father.parents[0], &father.parents[1], true);
-//     let father_bis_network = Network::crossover(
-//         &father.parents[0].ann,
-//         &father.parents[1].ann,
-//         father.parents[0].fitness,
-//         father.parents[1].fitness,
-//     );
-//     println!("Fixed Father:");
-//     Network::pretty_print(&father_bis_network.genome);
-//     let mut father_bis = father.clone();
-//     father_bis.ann = father_bis_network;
-//     father_bis.render("tmp/father_bis.dot", "father", false);
-//
-//
-//     // let mut offspring = Specimen::crossover(&father, &mother, true);
-//     // println!("Failed Offspring:");
-//     // Network::pretty_print(&offspring.ann.genome);
-//     // println!("Offspring is valid ? {}", offspring.ann.is_valid());
-// }
+/// Takes the structure step, exiting if no specimen has a real score to rank by.
+fn evolve_or_exit(population: &mut Population<f32>) {
+    let before = population.generation();
+    population.evolve();
+    if population.generation() == before {
+        eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
+        std::process::exit(1);
+    }
+}
 
+/// Renders a single fresh specimen.
+fn _render_specimen(print_jumper: bool, print_weights: bool) {
+    let specimen: Specimen<f32> = Specimen::new(2, 1);
+    specimen
+        .render("examples/origin.dot", "origin", print_jumper, print_weights)
+        .expect("Fail to render the specimen");
+}
 
 fn main() {
-    let (pretty_print, visualize, print_jumper, print_weights): (bool, bool, bool, bool) =
-        (false, true, false, false);
-    // _dev_population(pretty_print, visualize, print_weights);
-
-    // _test_specimen_mutation(pretty_print, visualize, print_weights);
-    // _test_crossover();
-    // _test_population_crossover(pretty_print, visualize, print_weights);
-    _test_population_selection(pretty_print, visualize, print_jumper, print_weights);
-    // _test_on_defective_specimens();
-    // _test_crossover3_on_defective_specimens();
+    let (pretty, print_jumper, print_weights) = (false, false, false);
+    test_population_selection(pretty, print_jumper, print_weights);
 }

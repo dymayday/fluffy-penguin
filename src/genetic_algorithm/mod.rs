@@ -1,5 +1,7 @@
+//! EANT2 evolutionary outer loop, CMA-ES weight tuning, and specimen management.
+
 mod cmaes;
-pub mod individual;
+mod individual;
 mod mutation;
 mod population;
 

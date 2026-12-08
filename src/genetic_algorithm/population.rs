@@ -1,14 +1,16 @@
 //! A population of Specimens, evolved with EANT2's structure search.
 
 use crate::cge::{Allele, TopologyKey};
-use crate::error::*;
+use crate::error::{ErrorKind, GenError, GenResult, render_error, serialization_error};
 use crate::genetic_algorithm::individual::Specimen;
-use rand::{seq::index, seq::IndexedRandom, RngExt};
+use rand::rngs::Xoshiro256PlusPlus;
+use rand::{RngExt, SeedableRng, seq::IndexedRandom, seq::index};
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::io;
+use std::path::{Path, PathBuf};
 
-
-/// The number of concurrent process used during the visualisation export phase to SVG.
+/// The number of concurrent worker threads used during SVG export.
 const EXPORT_CPU_COUNT: usize = 4;
 /// Default probability that a child is the crossover of two seeds rather than a mutated seed.
 const DEFAULT_CROSSOVER_RATE: f32 = 0.5;
@@ -18,45 +20,143 @@ const CHILD_TRIES: usize = 10;
 /// Default cap on a specimen's CMA-ES steps (the 2008 EANT2 chapter's "few fevals" setting).
 pub(crate) const DEFAULT_MAX_TUNING_STEPS: usize = 10_000;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Population<T> {
-    pub species: Vec<Specimen<T>>,
-    pub generation_counter: usize,
-    /// The largest Global Innovation Number in use.
-    gin: usize,
-    /// The unique ID of the next new Neuron added to the linear genome by structural mutation.
-    nn_id: usize,
-    /// The maximum number of seeds `evolve()` keeps.
-    lambda: usize,
-    /// Probability that a child comes from crossover.
-    crossover_rate: f32,
-    /// Cap on each specimen's CMA-ES steps.
-    max_tuning_steps: usize,
+fn random_rng() -> Xoshiro256PlusPlus {
+    Xoshiro256PlusPlus::from_rng(&mut rand::rng())
 }
 
+/// A population of [`Specimen`]s evolved with EANT2's structure search and CMA-ES weight tuning.
+///
+/// # Examples
+///
+/// ```
+/// use fluffy_penguin::genetic_algorithm::Population;
+///
+/// let mut pop = Population::with_seed(4, 2, 1, 42);
+/// pop.set_max_tuning_steps(2);
+///
+/// while !pop.is_tuned() {
+///     pop.exploitation();
+///     for specimen in pop.species_mut().iter_mut().filter(|s| !s.is_tuned()) {
+///         specimen.update_input(&[1.0, -0.5]);
+///         let out = specimen.evaluate()[0];
+///         specimen.fitness = -(out - 0.5).powi(2);
+///     }
+/// }
+/// pop.evolve();
+/// assert_eq!(pop.generation(), 1);
+/// ```
+#[derive(Clone, Debug)]
+pub struct Population<T> {
+    pub(crate) species: Vec<Specimen<T>>,
+    pub(crate) generation_counter: usize,
+    /// The largest Global Innovation Number in use.
+    pub(crate) gin: usize,
+    /// The unique ID of the next new Neuron added to the linear genome by structural mutation.
+    pub(crate) nn_id: usize,
+    /// The maximum number of seeds `evolve()` keeps.
+    pub(crate) lambda: usize,
+    /// Probability that a child comes from crossover.
+    pub(crate) crossover_rate: f32,
+    /// Cap on each specimen's CMA-ES steps.
+    pub(crate) max_tuning_steps: usize,
+    /// Internal PRNG driving initialization, CMA-ES draws, mutation, and crossover.
+    rng: Xoshiro256PlusPlus,
+}
+
+impl<T> Population<T> {
+    /// Returns a read-only slice of the specimens in this population.
+    pub fn species(&self) -> &[Specimen<T>] {
+        &self.species
+    }
+
+    /// Returns a mutable slice of the specimens in this population for in-place scoring (including
+    /// parallel scoring via `rayon::par_iter_mut`).
+    ///
+    /// # Invariant
+    ///
+    /// Score specimens in place rather than replacing elements with specimens from a different
+    /// population or incompatible dimensions. Swapping in an incompatible specimen will disable
+    /// crossover with incompatible mates and cause [`save_to_file`](Population::save_to_file) to
+    /// fail validation with [`ErrorKind::Serialization`].
+    pub fn species_mut(&mut self) -> &mut [Specimen<T>] {
+        &mut self.species
+    }
+
+    /// Returns the number of completed [`evolve`](Population::evolve) generations.
+    pub fn generation(&self) -> usize {
+        self.generation_counter
+    }
+}
 
 impl Population<f32> {
-    /// A population of minimal networks: one Neuron per output, connected to every input.
+    /// Creates a population of minimal networks (one neuron per output, connected to every input)
+    /// using an entropy-seeded internal RNG.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `population_size < 2`, `input_size == 0`, or `output_size == 0`.
     pub fn new(population_size: usize, input_size: usize, output_size: usize) -> Self {
-        assert!(population_size >= 2, "population size should be >= 2.");
-        assert!(input_size >= 1, "input size should be >= 1.");
-        assert!(output_size >= 1, "output size should be >= 1.");
-        Population::from_species(
-            (0..population_size)
-                .map(|_| Specimen::new(input_size, output_size))
-                .collect(),
+        Population::new_with_rng(population_size, input_size, output_size, random_rng())
+    }
+
+    /// Creates a population of minimal networks with a deterministic PRNG seeded from `seed`.
+    ///
+    /// Initial weights, CMA-ES tuning draws, crossover decisions, and structural mutations all
+    /// draw from this RNG. Runs are bit-for-bit reproducible for the same crate version, resolved
+    /// `rand`/`rand_distr` versions, target architecture, and deterministic scoring sequence.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `population_size < 2`, `input_size == 0`, or `output_size == 0`.
+    pub fn with_seed(
+        population_size: usize,
+        input_size: usize,
+        output_size: usize,
+        seed: u64,
+    ) -> Self {
+        Population::new_with_rng(
+            population_size,
+            input_size,
+            output_size,
+            Xoshiro256PlusPlus::seed_from_u64(seed),
         )
     }
 
-
-    /// New population of only specimen from the example.
-    pub fn new_from_example(population_size: usize) -> Self {
-        assert!(population_size >= 2, "population size should be >= 2.");
-        Population::from_species((0..population_size).map(|_| Specimen::new_from_example()).collect())
+    /// Re-seeds the population's internal PRNG for subsequent [`exploitation`](Self::exploitation)
+    /// and [`evolve`](Self::evolve) calls (for example, after [`load_from_file`](Self::load_from_file)).
+    pub fn set_seed(&mut self, seed: u64) -> &mut Self {
+        self.rng = Xoshiro256PlusPlus::seed_from_u64(seed);
+        self
     }
 
+    fn new_with_rng(
+        population_size: usize,
+        input_size: usize,
+        output_size: usize,
+        mut rng: Xoshiro256PlusPlus,
+    ) -> Self {
+        assert!(population_size >= 2, "population size should be >= 2.");
+        assert!(input_size >= 1, "input size should be >= 1.");
+        assert!(output_size >= 1, "output size should be >= 1.");
+        let species = (0..population_size)
+            .map(|_| Specimen::new_with_rng(input_size, output_size, &mut rng))
+            .collect();
+        Population::from_species(species, rng)
+    }
 
-    fn from_species(species: Vec<Specimen<f32>>) -> Self {
+    /// New population of only specimen from the paper example.
+    #[cfg(test)]
+    pub(crate) fn new_from_example(population_size: usize) -> Self {
+        assert!(population_size >= 2, "population size should be >= 2.");
+        Population::from_species(
+            (0..population_size)
+                .map(|_| Specimen::new_from_example())
+                .collect(),
+            random_rng(),
+        )
+    }
+
+    fn from_species(species: Vec<Specimen<f32>>, rng: Xoshiro256PlusPlus) -> Self {
         let lambda = species.len() / 2;
         let mut population = Population {
             species,
@@ -66,99 +166,112 @@ impl Population<f32> {
             lambda,
             crossover_rate: DEFAULT_CROSSOVER_RATE,
             max_tuning_steps: DEFAULT_MAX_TUNING_STEPS,
+            rng,
         };
         population.reset_counters();
         population
     }
 
+    /// Crate-private constructor used by [`crate::serialization::load_population`].
+    pub(crate) fn from_parts(
+        species: Vec<Specimen<f32>>,
+        generation_counter: usize,
+        gin: usize,
+        nn_id: usize,
+        lambda: usize,
+        crossover_rate: f32,
+        max_tuning_steps: usize,
+    ) -> Self {
+        Population {
+            species,
+            generation_counter,
+            gin,
+            nn_id,
+            lambda,
+            crossover_rate,
+            max_tuning_steps,
+            rng: random_rng(),
+        }
+    }
 
-    /// Sets the counters from the genomes: the largest gin, and the largest Neuron id + 1.
-    fn reset_counters(&mut self) {
+    /// Computes `(max_gin, next_nn_id)` across every gene currently in `self.species`.
+    fn scanned_counters(&self) -> (usize, usize) {
         let genes = || self.species.iter().flat_map(|s| s.ann.genome.iter());
         let gin = genes().map(|n| n.gin).max().unwrap_or(0);
         let nn_id = genes()
             .filter_map(|n| match n.allele {
-                Allele::Neuron { id } => Some(id + 1),
+                Allele::Neuron { id } => Some(id.saturating_add(1)),
                 _ => None,
             })
             .max()
             .unwrap_or(0);
+        (gin, nn_id)
+    }
+
+    /// Sets the counters from the genomes: the largest gin, and the largest Neuron id + 1.
+    fn reset_counters(&mut self) {
+        let (gin, nn_id) = self.scanned_counters();
         self.gin = gin;
         self.nn_id = nn_id;
     }
 
-
-    /// Sets the maximum number of seeds `evolve()` keeps. It defaults to half the population.
-    pub fn with_lambda(mut self, lambda: usize) -> Self {
-        self.set_lambda(lambda);
-        self
+    /// Ensures `self.gin` and `self.nn_id` stay at or above every live gene in `self.species`
+    /// without ever moving backwards.
+    fn sync_counters(&mut self) {
+        let (gin, nn_id) = self.scanned_counters();
+        self.gin = self.gin.max(gin);
+        self.nn_id = self.nn_id.max(nn_id);
     }
 
-
-    /// Shrinks the population size to fit a desired value.
-    /// Warning: shrinking the population after an evolution process has occured will result in a
-    /// duplication of some specimen if the new population size is smaller than the previous one.
-    pub fn shrink_to(mut self, population_size: usize) -> Self {
-        // If there is enought blood to feed our needs, we just cut through some species from the population.
-        if population_size <= self.species.len() {
-            self.species.truncate(population_size);
-        } else {
-            // But if there is not enough individual to satisfy our appetite, we fill the extra slots
-            // with unscored copies of the networks we have in stock (without their tuning state).
-            let extra: Vec<Specimen<f32>> = self
-                .species
-                .iter()
-                .cycle()
-                .take(population_size - self.species.len())
-                .map(Specimen::offspring_of)
-                .collect();
-            self.species.extend(extra);
-        }
-        self
-    }
-
-
     /// Sets the maximum number of seeds `evolve()` keeps. It defaults to half the population.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `lambda == 0`.
     pub fn set_lambda(&mut self, lambda: usize) -> &mut Self {
         assert!(lambda >= 1, "lambda should be >= 1.");
         self.lambda = lambda;
         self
     }
 
-
-    /// Sets the probability that a child is the crossover of two seeds; 0 turns crossover off.
+    /// Sets the probability that a child is the crossover of two seeds; `0.0` turns crossover off.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `rate` is outside `[0.0, 1.0]` or is NaN.
     pub fn set_crossover_rate(&mut self, rate: f32) -> &mut Self {
         assert!((0.0..=1.0).contains(&rate), "crossover rate should be in [0, 1].");
         self.crossover_rate = rate;
         self
     }
 
-
     /// One CMA-ES tuning cycle per specimen: records the score of the weights it handed out last,
     /// then hands out the next weights to try (fitness NaN) or finishes. Score every specimen that
     /// isn't tuned after each call, with scores that stay comparable from one call to the next.
     pub fn exploitation(&mut self) {
         let cap = self.max_tuning_steps;
+        let rng = &mut self.rng;
         for specimen in &mut self.species {
-            specimen.exploit(cap);
+            specimen.exploit_with(cap, rng);
         }
     }
-
 
     /// Whether every specimen's weight tuning has ended: the moment to call `evolve()`.
     pub fn is_tuned(&self) -> bool {
         self.species.iter().all(Specimen::is_tuned)
     }
 
-
     /// Sets the cap on each specimen's CMA-ES steps (default 10,000). Lowering it takes effect at
     /// the next `exploitation()`; raising it doesn't restart finished tuning.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `steps == 0`.
     pub fn set_max_tuning_steps(&mut self, steps: usize) -> &mut Self {
         assert!(steps >= 1, "max tuning steps should be >= 1.");
         self.max_tuning_steps = steps;
         self
     }
-
 
     /// EANT2's structure step, meant to run once `is_tuned()`. Settles every specimen (records any
     /// pending score and puts its best weights back), keeps up to `lambda` seeds (best fitness
@@ -174,11 +287,20 @@ impl Population<f32> {
             return;
         }
 
+        // Resync counters after settle() (so any rejected pruning probe has already restored its
+        // original hidden neurons and GINs) and before generating children.
+        self.sync_counters();
+
         // Seeds are moved out, not cloned: their tuning state can be megabytes.
         let picked = Population::select_seeds(&self.species, self.lambda.min(size - 1));
-        let mut pool: Vec<Option<Specimen<f32>>> = std::mem::take(&mut self.species).into_iter().map(Some).collect();
-        let seeds: Vec<Specimen<f32>> = picked.into_iter().map(|k| pool[k].take().expect("a seed is picked once")).collect();
-        let mut structures: HashSet<TopologyKey> = seeds.iter().map(|s| s.ann.topology_key()).collect();
+        let mut pool: Vec<Option<Specimen<f32>>> =
+            std::mem::take(&mut self.species).into_iter().map(Some).collect();
+        let seeds: Vec<Specimen<f32>> = picked
+            .into_iter()
+            .map(|k| pool[k].take().expect("a seed is picked once"))
+            .collect();
+        let mut structures: HashSet<TopologyKey> =
+            seeds.iter().map(|s| s.ann.topology_key()).collect();
         let mut children: Vec<Specimen<f32>> = Vec::with_capacity(size - seeds.len());
         let max_tries = self.child_try_limit(seeds.len());
         while seeds.len() + children.len() < size {
@@ -190,7 +312,11 @@ impl Population<f32> {
                 }
                 // Crossovers of the same seeds can keep rebuilding one union: after CHILD_TRIES
                 // duplicates, only mutations are tried.
-                let crossover_rate = if attempt < CHILD_TRIES { self.crossover_rate } else { 0.0 };
+                let crossover_rate = if attempt < CHILD_TRIES {
+                    self.crossover_rate
+                } else {
+                    0.0
+                };
                 child = self.make_child(&seeds, crossover_rate);
                 key = child.ann.topology_key();
             }
@@ -199,7 +325,7 @@ impl Population<f32> {
         }
 
         self.species = seeds.into_iter().chain(children).collect();
-        self.generation_counter += 1;
+        self.generation_counter = self.generation_counter.saturating_add(1);
     }
 
 
@@ -232,9 +358,13 @@ impl Population<f32> {
     }
 
 
-    /// The crossover of `a` and `b`, unless it is invalid or grew more than one structural
-    /// change could have (one sub-network: 1 + input count genes) beyond its longer parent.
+    /// The crossover of `a` and `b`, unless the parents are incompatible (mismatched dimensions,
+    /// root GINs, or innovation history) or the child is invalid or grew more than one structural
+    /// change could have (one sub-network: `1 + input count` genes) beyond its longer parent.
     fn crossover_child(a: &Specimen<f32>, b: &Specimen<f32>) -> Option<Specimen<f32>> {
+        if !crate::serialization::parents_compatible_for_crossover(&a.ann, &b.ann) {
+            return None;
+        }
         let child = Specimen::crossover(a, b);
         let limit = a.ann.genome.len().max(b.ann.genome.len()) + 1 + a.ann.input_map.len();
         if child.ann.genome.len() <= limit && child.ann.is_valid() {
@@ -258,19 +388,26 @@ impl Population<f32> {
 
     /// A child of the seeds: a crossover of two of them with probability `crossover_rate`,
     /// otherwise (or if that crossover is rejected) one seed with one structural mutation.
+    /// Falls back to an unmutated offspring copy if counters are exhausted.
     fn make_child(&mut self, seeds: &[Specimen<f32>], crossover_rate: f32) -> Specimen<f32> {
-        let mut rng = rand::rng();
-        if seeds.len() >= 2 && rng.random_bool(f64::from(crossover_rate)) {
-            let pair = index::sample(&mut rng, seeds.len(), 2);
-            if let Some(child) = Population::crossover_child(&seeds[pair.index(0)], &seeds[pair.index(1)]) {
+        if seeds.len() >= 2 && self.rng.random_bool(f64::from(crossover_rate)) {
+            let pair = index::sample(&mut self.rng, seeds.len(), 2);
+            if let Some(child) =
+                Population::crossover_child(&seeds[pair.index(0)], &seeds[pair.index(1)])
+            {
                 return child;
             }
         }
-        let mut child = seeds.choose(&mut rng).expect("evolve keeps at least one seed").offspring_of();
+        let mut child = seeds
+            .choose(&mut self.rng)
+            .expect("evolve keeps at least one seed")
+            .offspring_of();
         // The counters move even if `evolve` redraws this child, so no gin or id is reused.
-        let (gin, nn_id) = child.structural_mutation(self.gin, self.nn_id);
-        self.gin = gin;
-        self.nn_id = nn_id;
+        if let Some((gin, nn_id)) = child.structural_mutation_with(self.gin, self.nn_id, &mut self.rng)
+        {
+            self.gin = gin;
+            self.nn_id = nn_id;
+        }
         child
     }
 
@@ -286,46 +423,91 @@ impl Population<f32> {
     }
 
 
-    /// Visualisation of the artificial neural network of each specimen of our population with
-    /// GraphViz.
-    pub fn render(&self, root_path: &str, print_jumper: bool, print_weights: bool) {
-        use std::path::Path;
+    /// Renders every specimen's network to Graphviz `.dot` and `.svg` files under `root_path`
+    /// using up to 4 concurrent worker threads.
+    ///
+    /// Every worker thread is joined before returning; if any specimen fails to render, returns
+    /// the first error in specimen index order annotated with the specimen index and path.
+    pub fn render(
+        &self,
+        root_path: impl AsRef<Path>,
+        print_jumper: bool,
+        print_weights: bool,
+    ) -> GenResult<()> {
         use std::thread;
 
+        let root = root_path.as_ref();
         let chunk = self.species.len().div_ceil(EXPORT_CPU_COUNT).max(1);
 
-        // Specimen rendering is done in parallel, at most EXPORT_CPU_COUNT threads.
-        thread::scope(|scope| {
-            for (c, specimens) in self.species.chunks(chunk).enumerate() {
-                scope.spawn(move || {
-                    for (i, specimen) in (c * chunk..).zip(specimens) {
-                        let file_name = format!("Specimen_{:03}_g{:0>4}.dot", i, self.generation_counter);
-                        let file_path = Path::new(root_path).join(&file_name).to_string_lossy().to_string();
-                        specimen
-                            .render(&file_path, &format!("Specimen_{:03}", i), print_jumper, print_weights)
-                            .unwrap_or_else(|| panic!("Fail to render Specimen {}.", i));
-                    }
-                });
-            }
+        let chunk_errors: Vec<Option<(usize, PathBuf, GenError)>> = thread::scope(|scope| {
+            let handles: Vec<_> = self
+                .species
+                .chunks(chunk)
+                .enumerate()
+                .map(|(c, specimens)| {
+                    scope.spawn(move || {
+                        let mut first_err: Option<(usize, PathBuf, GenError)> = None;
+                        for (i, specimen) in (c * chunk..).zip(specimens) {
+                            let file_name =
+                                format!("Specimen_{i:03}_g{:0>4}.dot", self.generation_counter);
+                            let file_path = root.join(file_name);
+                            if let Err(err) = specimen.render(
+                                &file_path,
+                                &format!("Specimen_{i:03}"),
+                                print_jumper,
+                                print_weights,
+                            ) && first_err.is_none()
+                            {
+                                first_err = Some((i, file_path, err));
+                            }
+                        }
+                        first_err
+                    })
+                })
+                .collect();
+
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("render worker thread panicked"))
+                .collect()
         });
-    }
 
-
-    /// Save a Population to a file using Postcard serialization.
-    pub fn save_to_file(&self, file_name: &str) -> GenResult<()> {
-        crate::utils::create_parent_directory(file_name)?;
-        std::fs::write(file_name, postcard::to_stdvec(self)?)?;
+        if let Some((idx, path, err)) = chunk_errors.into_iter().flatten().next() {
+            return Err(annotate_render_error(idx, &path, err));
+        }
         Ok(())
     }
 
 
-    /// Load a Population from a Postcard file.
-    pub fn load_from_file(file_name: &str) -> GenResult<Self> {
-        // Leftover bytes mean a different or corrupt file (e.g. a pre-0.3 bincode save).
-        match postcard::take_from_bytes(&std::fs::read(file_name)?)? {
-            (population, []) => Ok(population),
-            _ => Err(postcard::Error::DeserializeBadEncoding.into()),
+    /// Saves this population to `file_path` in the crate's versioned binary format (`FLPG\x01`).
+    ///
+    /// Tuning state and internal RNG state are not saved. Validates all population invariants
+    /// before writing so every saved file is guaranteed to reload cleanly.
+    pub fn save_to_file(&self, file_path: impl AsRef<Path>) -> GenResult<()> {
+        crate::serialization::save_population(self, file_path.as_ref())
+    }
+
+
+    /// Loads a population from `file_path`, validating all structural and innovation-history
+    /// invariants.
+    ///
+    /// Loaded populations start with a fresh entropy-seeded RNG; call [`set_seed`](Self::set_seed)
+    /// before [`exploitation`](Self::exploitation) if you want deterministic continuation.
+    ///
+    /// Note: pre-1.0 (`v0.3.0` and earlier) files are rejected with [`ErrorKind::Serialization`].
+    pub fn load_from_file(file_path: impl AsRef<Path>) -> GenResult<Self> {
+        crate::serialization::load_population(file_path.as_ref())
+    }
+}
+
+fn annotate_render_error(specimen_index: usize, path: &Path, err: GenError) -> GenError {
+    let prefix = format!("specimen {specimen_index} ({})", path.display());
+    match err.into_kind() {
+        ErrorKind::Io(io_err) => {
+            GenError::from(io::Error::new(io_err.kind(), format!("{prefix}: {io_err}")))
         }
+        ErrorKind::Render(msg) => render_error(format!("{prefix}: {msg}")),
+        ErrorKind::Serialization(msg) => serialization_error(format!("{prefix}: {msg}")),
     }
 }
 
@@ -543,11 +725,11 @@ mod tests {
         let mut genes = Vec::new();
         for neuron in &parsed {
             let gene = &network.genome[neuron.index];
-            genes.push((gene.gin, gene.allele.clone(), neuron.parent));
+            genes.push((gene.gin, gene.allele, neuron.parent));
             for &(position, _) in &neuron.inputs {
                 let gene = &network.genome[position];
                 if !gene.is_neuron() {
-                    genes.push((gene.gin, gene.allele.clone(), Some(neuron.id)));
+                    genes.push((gene.gin, gene.allele, Some(neuron.id)));
                 }
             }
         }
@@ -1012,5 +1194,136 @@ mod tests {
 
         p.set_crossover_rate(1.0);
         assert_eq!(p.child_try_limit(3), 2 * CHILD_TRIES);
+    }
+
+    #[test]
+    fn swapped_foreign_specimen_syncs_counters_after_settle_and_save_validates() {
+        use crate::genetic_algorithm::individual::PendingPrune;
+        use std::collections::HashSet;
+
+        // Build a recipient population (counters gin = 2, nn_id = 1) with crossover off so every
+        // child is produced by mutation.
+        let mut pop = Population::with_seed(4, 1, 1, 77);
+        pop.set_crossover_rate(0.0);
+
+        // Inject a foreign evolved specimen with much higher GINs (up to 50) and hidden neuron
+        // ids (up to 20), plus simulate a rejected pruning probe whose `original` restores hidden
+        // neuron N20 (gin 50) only during settle() inside evolve()!
+        let mut original_net = Network::from_genome(
+            vec![n(0, 1, 2, 0), i(0, 2), n(20, 50, 1, 1), i(0, 51)],
+            1,
+            1,
+        );
+        original_net.genome[2].w = 0.0;
+        let (pruned_net, removed) = original_net.pruned(2).expect("N20 is prunable");
+        let mut foreign = Specimen::fresh(pruned_net);
+        foreign.best = Some((vec![1.0, 1.0, 0.0, 1.0], 10.0));
+        // Set up a pending prune probe that will be REJECTED (score -100 vs best 10) inside
+        // settle(), restoring `original_net` (with N20, gin 50, 51).
+        let tuner = crate::genetic_algorithm::cmaes::Cmaes::new(&[1.0, 1.0, 0.0, 1.0], &[0.1; 4]);
+        let candidate = tuner
+            .prune_candidate(&original_net.prunable())
+            .expect("candidate");
+        foreign.phase = Phase::Tuning {
+            start: vec![1.0, 1.0, 0.0, 1.0],
+            tuner: Box::new(tuner),
+            pending: Some(Box::new(PendingPrune::new_for_test(
+                original_net,
+                removed,
+                candidate,
+            ))),
+        };
+        foreign.awaiting = Some(Awaiting::PruneProbe);
+        foreign.fitness = -100.0;
+
+        // Replace slot 0 with the foreign specimen, give it the winning best score (10.0) so it
+        // becomes the primary seed.
+        pop.species_mut()[0] = foreign;
+        for s in pop.species_mut().iter_mut().skip(1) {
+            s.fitness = -5.0;
+        }
+
+        // Evolve several times with crossover off to guarantee structural additions occur, and
+        // verify BOTH per-specimen uniqueness AND full population-wide GIN/neuron-ID consistency.
+        for _ in 0..8 {
+            pop.evolve();
+            crate::serialization::validate_population(&pop)
+                .expect("population-wide GIN and neuron-ID invariants must hold after evolve");
+            for s in pop.species() {
+                let mut seen_gins = HashSet::new();
+                for g in s.ann().genome() {
+                    assert!(
+                        seen_gins.insert(g.gin()),
+                        "duplicate GIN {} after evolving swapped specimen",
+                        g.gin()
+                    );
+                }
+                assert!(s.ann().is_valid());
+            }
+            for s in pop.species_mut() {
+                s.fitness = s.ann().genome().len() as f32;
+            }
+        }
+        assert!(pop.gin > 51, "expected structural additions above injected GIN 51");
+        assert!(pop.nn_id >= 21);
+
+        // Now inject an incompatible specimen (wrong input_size = 3) and confirm save_to_file
+        // fails loudly instead of writing an unloadable file.
+        pop.species_mut()[1] = Specimen::new(3, 1);
+        let path = std::env::temp_dir().join(format!(
+            "fp_invalid_swap_save_{}.flpg",
+            std::process::id()
+        ));
+        let err = pop.save_to_file(&path).unwrap_err();
+        assert!(matches!(err.kind(), ErrorKind::Serialization(_)));
+        assert!(!path.exists(), "invalid population must not write a file");
+    }
+
+    #[test]
+    fn seeded_populations_replay_identically_for_mutation_and_crossover() {
+        let score = |s: &mut Specimen<f32>| {
+            let mut sum = 0.0_f32;
+            for &(x, y) in &[(-0.5_f32, 0.25_f32), (0.0, 0.5), (0.75, -0.25)] {
+                s.update_input(&[x, y]);
+                let out = s.evaluate()[0];
+                sum += (out - (x * x + y * y) * 0.5).powi(2);
+            }
+            -sum
+        };
+
+        for &crossover_rate in &[0.0_f32, 1.0_f32] {
+            let run = |seed: u64| {
+                let mut pop = Population::with_seed(6, 2, 1, seed);
+                pop.set_crossover_rate(crossover_rate);
+                pop.set_max_tuning_steps(3);
+                for _ in 0..4 {
+                    while !pop.is_tuned() {
+                        pop.exploitation();
+                        for s in pop.species_mut().iter_mut().filter(|s| !s.is_tuned()) {
+                            s.fitness = score(s);
+                        }
+                    }
+                    pop.evolve();
+                }
+                pop
+            };
+
+            let p1 = run(12345);
+            let p2 = run(12345);
+            let p_diff = run(99999);
+            assert_eq!(p1.generation(), p2.generation());
+            assert_eq!(p1.species().len(), p2.species().len());
+            for (s1, s2) in p1.species().iter().zip(p2.species().iter()) {
+                assert_eq!(s1.ann(), s2.ann());
+                assert_eq!(s1.fitness.to_bits(), s2.fitness.to_bits());
+            }
+            assert!(
+                p1.species()
+                    .iter()
+                    .zip(p_diff.species().iter())
+                    .any(|(a, b)| a.ann() != b.ann()),
+                "different seeds must produce distinct trajectories"
+            );
+        }
     }
 }
