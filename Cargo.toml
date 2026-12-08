@@ -3,6 +3,22 @@ name = "fluffy-penguin"
 version = "0.3.0"
 authors = ["meidhy <dymayday@gmail.com>"]
 edition = "2018"
+resolver = "3"
+rust-version = "1.89"
+description = "Evolutionary Acquisition of Neural Topologies (EANT2) with CMA-ES weight tuning and pruning"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/dymayday/fluffy-penguin"
+readme = "README.md"
+keywords = ["eant2", "neuroevolution", "genetic-algorithm", "neural-network", "cma-es"]
+categories = ["algorithms", "science"]
+exclude = [
+    "doc/*.pdf",
+    "docs/*",
+    "tmp/*",
+    ".github/*",
+    ".claude/*",
+    ".superpowers/*",
+]
 
 [dependencies]
 rand = "0.10"
