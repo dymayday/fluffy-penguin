@@ -1,0 +1,879 @@
+//! CMA-ES (Hansen 2016, "The CMA Evolution Strategy: A Tutorial"), as an ask/tell optimiser over
+//! `f64` vectors. Lower values are better.
+
+use nalgebra::{DMatrix, DVector};
+use rand::distributions::StandardNormal;
+use rand::Rng;
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+
+/// Longest history the Stagnation rule looks at.
+const MAX_HISTORY: usize = 20_000;
+
+
+/// Why a specimen's weight tuning ended.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TuningStop {
+    /// The distribution or a candidate stopped being finite; the last valid state was kept.
+    Numerical,
+    /// A whole step scored `-∞` (as fitness) or NaN.
+    EmptyStep,
+    /// The covariance matrix became too ill-conditioned (condition number above 1e14).
+    ConditionCov,
+    /// The scores stopped changing.
+    TolFun,
+    /// The step sizes became negligible.
+    TolX,
+    /// The scores stopped improving.
+    Stagnation,
+    /// The tuning-step cap was reached.
+    Cap,
+}
+
+
+/// A proposed new distribution, committed only if it is entirely finite.
+pub(crate) struct Proposal {
+    pub(crate) mean: DVector<f64>,
+    pub(crate) sigma: f64,
+    pub(crate) ps: DVector<f64>,
+    pub(crate) pc: DVector<f64>,
+    pub(crate) c: DMatrix<f64>,
+}
+
+
+/// One CMA-ES run. Fields are crate-visible so pruning (project 3) can read and adjust the
+/// distribution.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Cmaes {
+    pub(crate) n: usize,
+    pub(crate) lambda: usize,
+    pub(crate) mu: usize,
+    pub(crate) weights: Vec<f64>,
+    pub(crate) mueff: f64,
+    pub(crate) cs: f64,
+    pub(crate) ds: f64,
+    pub(crate) cc: f64,
+    pub(crate) c1: f64,
+    pub(crate) cmu: f64,
+    pub(crate) chi_n: f64,
+
+    pub(crate) mean: DVector<f64>,
+    pub(crate) sigma: f64,
+    pub(crate) c: DMatrix<f64>,
+    pub(crate) b: DMatrix<f64>,
+    /// Square roots of the eigenvalues of `c`.
+    pub(crate) d: DVector<f64>,
+    pub(crate) ps: DVector<f64>,
+    pub(crate) pc: DVector<f64>,
+
+    /// Completed steps (g).
+    pub(crate) steps: usize,
+    /// Distribution updates (u); skipped steps don't count.
+    pub(crate) updates: usize,
+    /// `updates` at the last eigendecomposition.
+    pub(crate) eigen_at: usize,
+    pub(crate) stop: Option<TuningStop>,
+
+    /// The current step's values: `None` until told, or when told missing.
+    pub(crate) values: Vec<Option<f64>>,
+    /// The index `ask` hands out next.
+    pub(crate) next: usize,
+
+    z: Vec<DVector<f64>>,
+    y: Vec<DVector<f64>>,
+    told: Vec<bool>,
+    told_count: usize,
+    best_history: VecDeque<f64>,
+    median_history: VecDeque<f64>,
+    tol_x: f64,
+}
+
+
+impl Cmaes {
+    /// A run around `mean` with `σ = 1` and `C = diag(stds²)`.
+    pub(crate) fn new(mean: &[f64], stds: &[f64]) -> Self {
+        assert!(!mean.is_empty() && mean.len() == stds.len(), "one step size per coordinate");
+        let n = mean.len();
+        let nf = n as f64;
+        let lambda = 4 + (3.0 * nf.ln()).floor() as usize;
+        let mu = lambda / 2;
+        let raw: Vec<f64> = (1..=mu).map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln()).collect();
+        let sum: f64 = raw.iter().sum();
+        let weights: Vec<f64> = raw.iter().map(|w| w / sum).collect();
+        let mueff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
+        let cs = (mueff + 2.0) / (nf + mueff + 5.0);
+        let ds = 1.0 + 2.0 * (((mueff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + cs;
+        let cc = (4.0 + mueff / nf) / (nf + 4.0 + 2.0 * mueff / nf);
+        let c1 = 2.0 / ((nf + 1.3).powi(2) + mueff);
+        let cmu = (1.0 - c1).min(2.0 * (mueff - 2.0 + 1.0 / mueff) / ((nf + 2.0).powi(2) + mueff));
+        let chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
+        let d = DVector::from_column_slice(stds);
+        let tol_x = 1e-12 * stds.iter().cloned().fold(0.0, f64::max);
+        Cmaes {
+            n,
+            lambda,
+            mu,
+            weights,
+            mueff,
+            cs,
+            ds,
+            cc,
+            c1,
+            cmu,
+            chi_n,
+            mean: DVector::from_column_slice(mean),
+            sigma: 1.0,
+            c: DMatrix::from_diagonal(&d.map(|s| s * s)),
+            b: DMatrix::identity(n, n),
+            d,
+            ps: DVector::zeros(n),
+            pc: DVector::zeros(n),
+            steps: 0,
+            updates: 0,
+            eigen_at: 0,
+            stop: None,
+            values: Vec::new(),
+            next: 0,
+            z: Vec::new(),
+            y: Vec::new(),
+            told: Vec::new(),
+            told_count: 0,
+            best_history: VecDeque::new(),
+            median_history: VecDeque::new(),
+            tol_x,
+        }
+    }
+
+
+    /// The current step's next candidate `(k, x_k)`, drawing the step's `z` when it starts.
+    /// `None` once a stopping rule has fired.
+    pub(crate) fn ask<R: Rng>(&mut self, rng: &mut R) -> Option<(usize, DVector<f64>)> {
+        if self.stop.is_some() {
+            return None;
+        }
+        if self.z.is_empty() {
+            let n = self.n;
+            self.z = (0..self.lambda)
+                .map(|_| DVector::from_iterator(n, (0..n).map(|_| rng.sample(StandardNormal))))
+                .collect();
+            self.y = vec![DVector::zeros(n); self.lambda];
+            self.values = vec![None; self.lambda];
+            self.told = vec![false; self.lambda];
+            self.told_count = 0;
+            self.next = 0;
+        }
+        let k = self.next;
+        debug_assert!(k < self.lambda, "every candidate of the step was handed out before being told");
+        if k >= self.lambda {
+            return None;
+        }
+        let y = &self.b * self.d.component_mul(&self.z[k]);
+        let x = &self.mean + &y * self.sigma;
+        if x.iter().any(|v| !v.is_finite()) {
+            self.stop = Some(TuningStop::Numerical);
+            return None;
+        }
+        self.y[k] = y;
+        self.next += 1;
+        Some((k, x))
+    }
+
+
+    /// Records candidate `k`'s value (lower is better; `None` is missing). The step's last value
+    /// completes the step.
+    pub(crate) fn tell(&mut self, k: usize, value: Option<f64>) {
+        debug_assert!(k < self.next && !self.told[k], "candidate {} told twice or never handed out", k);
+        if self.told[k] {
+            return;
+        }
+        self.told[k] = true;
+        self.told_count += 1;
+        self.values[k] = value;
+        if self.told_count == self.lambda {
+            self.complete_step();
+        }
+    }
+
+
+    fn complete_step(&mut self) {
+        let present: Vec<f64> = self.values.iter().filter_map(|v| *v).collect();
+        if let Some(&best) = present.iter().min_by(|a, b| a.partial_cmp(b).expect("no NaN")) {
+            let median = median(&present);
+            for (history, value) in [(&mut self.best_history, best), (&mut self.median_history, median)].iter_mut() {
+                history.push_back(*value);
+                if history.len() > MAX_HISTORY {
+                    history.pop_front();
+                }
+            }
+        }
+
+        let empty = self.values.iter().all(|v| v.map_or(true, |v| v == f64::INFINITY));
+        let mut condition = None;
+        if empty {
+            self.stop = Some(TuningStop::EmptyStep);
+        } else if present.len() >= self.mu {
+            let proposal = self.propose();
+            match self.try_commit(proposal) {
+                Ok(c) => condition = c,
+                Err(stop) => self.stop = Some(stop),
+            }
+        }
+        self.steps += 1;
+        self.z.clear();
+        if self.stop.is_none() {
+            self.stop = self.convergence_stop(condition, &present);
+        }
+    }
+
+
+    /// Hansen 2016 B.3's ConditionCov, TolFun, TolX and Stagnation, in that order.
+    fn convergence_stop(&self, condition: Option<f64>, latest: &[f64]) -> Option<TuningStop> {
+        if condition.map_or(false, |c| c > 1e14) {
+            return Some(TuningStop::ConditionCov);
+        }
+
+        let nf = self.n as f64;
+        let h = 10 + (30.0 * nf / self.lambda as f64).ceil() as usize;
+        if self.best_history.len() >= h {
+            let recent = self.best_history.iter().skip(self.best_history.len() - h).chain(latest);
+            let (lo, hi) = recent.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+            let all_finite = self.best_history.iter().skip(self.best_history.len() - h).chain(latest).all(|v| v.is_finite());
+            if all_finite && hi - lo < 1e-12 {
+                return Some(TuningStop::TolFun);
+            }
+        }
+
+        let tiny = |v: f64| self.sigma * v < self.tol_x;
+        if (0..self.n).all(|i| tiny(self.c[(i, i)].sqrt()) && tiny(self.pc[i].abs())) {
+            return Some(TuningStop::TolX);
+        }
+
+        let shortest = (120.0 + 30.0 * nf / self.lambda as f64).ceil() as usize;
+        let window = ((0.2 * self.steps as f64).ceil() as usize).max(shortest).min(MAX_HISTORY);
+        if self.best_history.len() >= window {
+            let part = (0.3 * window as f64).ceil() as usize;
+            let stagnant = |history: &VecDeque<f64>| {
+                let last: Vec<f64> = history.iter().skip(history.len() - window).cloned().collect();
+                median(&last[last.len() - part..]) >= median(&last[..part])
+            };
+            if stagnant(&self.best_history) && stagnant(&self.median_history) {
+                return Some(TuningStop::Stagnation);
+            }
+        }
+        None
+    }
+
+
+    /// The update of the tutorial, from the step's `μ` best candidates by `rank`.
+    fn propose(&self) -> Proposal {
+        let order = rank(&self.values);
+        let mut yw = DVector::zeros(self.n);
+        let mut zw = DVector::zeros(self.n);
+        for (w, &k) in self.weights.iter().zip(&order) {
+            yw += &self.y[k] * *w;
+            zw += &self.z[k] * *w;
+        }
+        let mean = &self.mean + &yw * self.sigma;
+        let ps = &self.ps * (1.0 - self.cs) + (&self.b * zw) * (self.cs * (2.0 - self.cs) * self.mueff).sqrt();
+        let ps_norm = ps.norm();
+        let sigma = self.sigma * ((self.cs / self.ds) * (ps_norm / self.chi_n - 1.0)).min(1.0).exp();
+        let left = ps_norm / (1.0 - (1.0 - self.cs).powi(2 * (self.updates as i32 + 1))).sqrt();
+        let hsig = if left < (1.4 + 2.0 / (self.n as f64 + 1.0)) * self.chi_n { 1.0 } else { 0.0 };
+        let pc = &self.pc * (1.0 - self.cc) + &yw * (hsig * (self.cc * (2.0 - self.cc) * self.mueff).sqrt());
+        let delta = (1.0 - hsig) * self.cc * (2.0 - self.cc);
+        let mut c = &self.c * (1.0 + self.c1 * delta - self.c1 - self.cmu);
+        c.ger(self.c1, &pc, &pc, 1.0);
+        for (w, &k) in self.weights.iter().zip(&order) {
+            c.ger(self.cmu * w, &self.y[k], &self.y[k], 1.0);
+        }
+        Proposal { mean, sigma, ps, pc, c }
+    }
+
+
+    /// Commits `p` if every entry is finite (and, on a refresh step, its eigendecomposition is
+    /// valid). Returns the condition number after a refresh. On failure nothing changes.
+    pub(crate) fn try_commit(&mut self, p: Proposal) -> Result<Option<f64>, TuningStop> {
+        let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
+        if !(finite(p.mean.as_slice()) && p.sigma.is_finite() && finite(p.ps.as_slice()) && finite(p.pc.as_slice())
+            && finite(p.c.as_slice()))
+        {
+            return Err(TuningStop::Numerical);
+        }
+        let refresh_due = (self.updates + 1 - self.eigen_at) as f64 > 0.5 / (self.n as f64 * (self.c1 + self.cmu));
+        let decomposed = if refresh_due { Some(decompose(&p.c, self.n)?) } else { None };
+        self.mean = p.mean;
+        self.sigma = p.sigma;
+        self.ps = p.ps;
+        self.pc = p.pc;
+        self.updates += 1;
+        match decomposed {
+            Some((c, b, eigenvalues)) => {
+                self.c = c;
+                Ok(Some(self.install(b, &eigenvalues)))
+            }
+            None => {
+                self.c = p.c;
+                Ok(None)
+            }
+        }
+    }
+
+
+    /// Decomposes the current `C` now, without counting as an update. Returns the condition
+    /// number. On failure nothing changes. Pruning (project 3) calls it after editing `C`.
+    #[allow(dead_code)]
+    pub(crate) fn refresh_eigen(&mut self) -> Result<f64, TuningStop> {
+        let (c, b, eigenvalues) = decompose(&self.c, self.n)?;
+        self.c = c;
+        Ok(self.install(b, &eigenvalues))
+    }
+
+
+    fn install(&mut self, b: DMatrix<f64>, eigenvalues: &DVector<f64>) -> f64 {
+        self.b = b;
+        self.d = eigenvalues.map(f64::sqrt);
+        self.eigen_at = self.updates;
+        eigenvalues.max() / eigenvalues.min()
+    }
+}
+
+
+/// `c` symmetrised (off-diagonal pairs averaged without overflow), its eigenvectors and its
+/// eigenvalues, or `Numerical` if any of them isn't finite or an eigenvalue isn't positive.
+fn decompose(c: &DMatrix<f64>, n: usize) -> Result<(DMatrix<f64>, DMatrix<f64>, DVector<f64>), TuningStop> {
+    let mut sym = c.clone();
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let average = 0.5 * c[(i, j)] + 0.5 * c[(j, i)];
+            sym[(i, j)] = average;
+            sym[(j, i)] = average;
+        }
+    }
+    if sym.iter().any(|v| !v.is_finite()) {
+        return Err(TuningStop::Numerical);
+    }
+    let eigen = sym.clone().try_symmetric_eigen(f64::EPSILON, 1000 * n).ok_or(TuningStop::Numerical)?;
+    let valid = eigen.eigenvalues.iter().all(|v| v.is_finite() && *v > 0.0)
+        && eigen.eigenvectors.iter().all(|v| v.is_finite());
+    if valid {
+        Ok((sym, eigen.eigenvectors, eigen.eigenvalues))
+    } else {
+        Err(TuningStop::Numerical)
+    }
+}
+
+
+/// The `len/2` order statistic of non-NaN `values`, on a scratch copy (never an average, so
+/// infinities can't make NaN).
+fn median(values: &[f64]) -> f64 {
+    let mut scratch = values.to_vec();
+    let middle = scratch.len() / 2;
+    *scratch.select_nth_unstable_by(middle, |a, b| a.partial_cmp(b).expect("no NaN")).1
+}
+
+
+/// Candidate indices, best first: `-∞`, finite ascending, `+∞`, then missing; ties keep order.
+pub(crate) fn rank(values: &[Option<f64>]) -> Vec<usize> {
+    let key = |v: &Option<f64>| match *v {
+        None => (3, 0.0),
+        Some(x) if x == f64::NEG_INFINITY => (0, 0.0),
+        Some(x) if x == f64::INFINITY => (2, 0.0),
+        Some(x) => (1, x),
+    };
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (ka, kb) = (key(&values[a]), key(&values[b]));
+        ka.0.cmp(&kb.0).then(ka.1.partial_cmp(&kb.1).unwrap_or(Ordering::Equal))
+    });
+    order
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::{DMatrix, DVector};
+    use rand::distributions::StandardNormal;
+    use rand::rngs::StdRng;
+    use rand::{Rng, SeedableRng};
+
+    fn close(a: f64, b: f64, tol: f64) -> bool {
+        (a - b).abs() <= tol * 1.0_f64.max(a.abs()).max(b.abs())
+    }
+
+    fn sphere(x: &DVector<f64>) -> f64 {
+        x.iter().map(|v| v * v).sum()
+    }
+
+    /// Runs whole steps until `f < target` (returns the steps taken) or `max_steps` or a stop.
+    fn minimise(es: &mut Cmaes, f: impl Fn(&DVector<f64>) -> f64, seed: u64, target: f64, max_steps: usize) -> Option<usize> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        while es.steps < max_steps {
+            for _ in 0..es.lambda {
+                let (k, x) = es.ask(&mut rng)?;
+                let value = f(&x);
+                if value < target {
+                    return Some(es.steps);
+                }
+                es.tell(k, Some(value));
+            }
+        }
+        None
+    }
+
+    /// Asks a whole step's candidates, then tells `values` in order. Returns the candidates.
+    fn step(es: &mut Cmaes, rng: &mut StdRng, values: &[Option<f64>]) -> Vec<DVector<f64>> {
+        let xs: Vec<DVector<f64>> = (0..es.lambda).map(|_| es.ask(rng).expect("not stopped").1).collect();
+        for (k, &v) in values.iter().enumerate() {
+            es.tell(k, v);
+        }
+        xs
+    }
+
+    /// The distribution state, to compare before and after a step.
+    fn state(es: &Cmaes) -> (DVector<f64>, f64, DVector<f64>, DVector<f64>, DMatrix<f64>, DMatrix<f64>, DVector<f64>, usize) {
+        (es.mean.clone(), es.sigma, es.ps.clone(), es.pc.clone(), es.c.clone(), es.b.clone(), es.d.clone(), es.updates)
+    }
+
+    fn no_nan(es: &Cmaes) -> bool {
+        let finite = |v: &[f64]| v.iter().all(|x| !x.is_nan());
+        finite(es.mean.as_slice()) && !es.sigma.is_nan() && finite(es.ps.as_slice()) && finite(es.pc.as_slice())
+            && finite(es.c.as_slice()) && finite(es.b.as_slice()) && finite(es.d.as_slice())
+    }
+
+    #[test]
+    fn parameters_at_n10() {
+        let es = Cmaes::new(&[0.0; 10], &[1.0; 10]);
+        assert_eq!((es.lambda, es.mu), (10, 5));
+        let w = [0.456273, 0.270753, 0.162231, 0.085234, 0.025510];
+        for (a, b) in es.weights.iter().zip(&w) {
+            assert!((a - b).abs() < 1e-6, "{} vs {}", a, b);
+        }
+        for &(a, b) in &[
+            (es.mueff, 3.167299),
+            (es.cs, 0.284429),
+            (es.ds, 1.284429),
+            (es.cc, 0.294990),
+            (es.c1, 0.015284),
+            (es.cmu, 0.020154),
+            (es.chi_n, 3.084727),
+        ] {
+            assert!((a - b).abs() < 1e-6, "{} vs {}", a, b);
+        }
+    }
+
+    /// A plain-loop CMA-ES step at n = 2 (no nalgebra), written from the tutorial's equations.
+    struct Reference {
+        m: [f64; 2],
+        sigma: f64,
+        ps: [f64; 2],
+        pc: [f64; 2],
+        c: [[f64; 2]; 2],
+        b: [[f64; 2]; 2],
+        d: [f64; 2],
+        u: usize,
+    }
+
+    impl Reference {
+        const N: f64 = 2.0;
+
+        fn params() -> (usize, Vec<f64>, f64, f64, f64, f64, f64, f64, f64) {
+            let lambda = 4 + (3.0 * Self::N.ln()).floor() as usize;
+            let mu = lambda / 2;
+            let raw: Vec<f64> = (1..=mu).map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln()).collect();
+            let sum: f64 = raw.iter().sum();
+            let w: Vec<f64> = raw.iter().map(|x| x / sum).collect();
+            let mueff = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
+            let n = Self::N;
+            let cs = (mueff + 2.0) / (n + mueff + 5.0);
+            let ds = 1.0 + 2.0 * (((mueff - 1.0) / (n + 1.0)).sqrt() - 1.0).max(0.0) + cs;
+            let cc = (4.0 + mueff / n) / (n + 4.0 + 2.0 * mueff / n);
+            let c1 = 2.0 / ((n + 1.3) * (n + 1.3) + mueff);
+            let cmu = (1.0 - c1).min(2.0 * (mueff - 2.0 + 1.0 / mueff) / ((n + 2.0) * (n + 2.0) + mueff));
+            let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
+            (lambda, w, mueff, cs, ds, cc, c1, cmu, chi_n)
+        }
+
+        fn sample(&self, z: &[f64; 2]) -> ([f64; 2], [f64; 2]) {
+            let dz = [self.d[0] * z[0], self.d[1] * z[1]];
+            let y = [
+                self.b[0][0] * dz[0] + self.b[0][1] * dz[1],
+                self.b[1][0] * dz[0] + self.b[1][1] * dz[1],
+            ];
+            ([self.m[0] + self.sigma * y[0], self.m[1] + self.sigma * y[1]], y)
+        }
+
+        fn update(&mut self, zs: &[[f64; 2]], ys: &[[f64; 2]], values: &[f64]) {
+            let (_, w, mueff, cs, ds, cc, c1, cmu, chi_n) = Self::params();
+            let mut order: Vec<usize> = (0..values.len()).collect();
+            order.sort_by(|&a, &b| values[a].partial_cmp(&values[b]).unwrap());
+            let (mut yw, mut zw) = ([0.0; 2], [0.0; 2]);
+            for (i, &k) in order.iter().take(w.len()).enumerate() {
+                for j in 0..2 {
+                    yw[j] += w[i] * ys[k][j];
+                    zw[j] += w[i] * zs[k][j];
+                }
+            }
+            for j in 0..2 {
+                self.m[j] += self.sigma * yw[j];
+            }
+            let bzw = [self.b[0][0] * zw[0] + self.b[0][1] * zw[1], self.b[1][0] * zw[0] + self.b[1][1] * zw[1]];
+            let kps = (cs * (2.0 - cs) * mueff).sqrt();
+            for j in 0..2 {
+                self.ps[j] = (1.0 - cs) * self.ps[j] + kps * bzw[j];
+            }
+            let ps_norm = (self.ps[0] * self.ps[0] + self.ps[1] * self.ps[1]).sqrt();
+            self.sigma *= ((cs / ds) * (ps_norm / chi_n - 1.0)).min(1.0).exp();
+            let left = ps_norm / (1.0 - (1.0 - cs).powi(2 * (self.u as i32 + 1))).sqrt();
+            let hsig = if left < (1.4 + 2.0 / (Self::N + 1.0)) * chi_n { 1.0 } else { 0.0 };
+            let kpc = hsig * (cc * (2.0 - cc) * mueff).sqrt();
+            for j in 0..2 {
+                self.pc[j] = (1.0 - cc) * self.pc[j] + kpc * yw[j];
+            }
+            let delta = (1.0 - hsig) * cc * (2.0 - cc);
+            let mut c = [[0.0; 2]; 2];
+            for r in 0..2 {
+                for s in 0..2 {
+                    let mut rank_mu = 0.0;
+                    for (i, &k) in order.iter().take(w.len()).enumerate() {
+                        rank_mu += w[i] * ys[k][r] * ys[k][s];
+                    }
+                    c[r][s] = (1.0 + c1 * delta - c1 - cmu) * self.c[r][s] + c1 * self.pc[r] * self.pc[s] + cmu * rank_mu;
+                }
+            }
+            self.c = c;
+            self.u += 1;
+        }
+    }
+
+    #[test]
+    fn two_steps_match_reference() {
+        let seed = 7;
+        let mut es = Cmaes::new(&[0.5, -1.0], &[0.1, 2.0]);
+        let mut reference = Reference {
+            m: [0.5, -1.0],
+            sigma: 1.0,
+            ps: [0.0; 2],
+            pc: [0.0; 2],
+            c: [[0.01, 0.0], [0.0, 4.0]],
+            b: [[1.0, 0.0], [0.0, 1.0]],
+            d: [0.1, 2.0],
+            u: 0,
+        };
+        let (lambda, ..) = Reference::params();
+        assert_eq!(es.lambda, lambda);
+        let mut rng = StdRng::seed_from_u64(seed);
+        let mut ref_rng = StdRng::seed_from_u64(seed);
+        let steps_values = [[3.0, 1.0, 4.0, 1.5, 5.0, 9.0], [2.0, 7.0, 1.0, 8.0, 2.5, 0.5]];
+
+        for (step_index, values) in steps_values.iter().enumerate() {
+            let zs: Vec<[f64; 2]> = (0..lambda)
+                .map(|_| [ref_rng.sample(StandardNormal), ref_rng.sample(StandardNormal)])
+                .collect();
+            let mut ys = Vec::new();
+            for (k, z) in zs.iter().enumerate() {
+                let (x, y) = reference.sample(z);
+                ys.push(y);
+                let (core_k, core_x) = es.ask(&mut rng).expect("not stopped");
+                assert_eq!(core_k, k);
+                for j in 0..2 {
+                    assert!(close(core_x[j], x[j], 1e-12), "step {} candidate {}: {} vs {}", step_index, k, core_x[j], x[j]);
+                }
+            }
+            for (k, &v) in values.iter().enumerate() {
+                es.tell(k, Some(v));
+            }
+            reference.update(&zs, &ys, values);
+
+            for j in 0..2 {
+                assert!(close(es.mean[j], reference.m[j], 1e-9), "mean");
+                assert!(close(es.ps[j], reference.ps[j], 1e-9), "ps");
+                assert!(close(es.pc[j], reference.pc[j], 1e-9), "pc");
+                for k in 0..2 {
+                    assert!(close(es.c[(j, k)], reference.c[j][k], 1e-9), "c");
+                }
+            }
+            assert!(close(es.sigma, reference.sigma, 1e-9), "sigma");
+
+            if step_index == 0 {
+                assert_eq!(es.updates, 1);
+                es.refresh_eigen().expect("valid covariance");
+                assert_eq!(es.updates, 1, "a refresh doesn't count as an update");
+                let d2 = DMatrix::from_diagonal(&es.d.map(|v| v * v));
+                let rebuilt = &es.b * d2 * es.b.transpose();
+                let identity = es.b.transpose() * &es.b;
+                for j in 0..2 {
+                    assert!(es.d[j] > 0.0);
+                    for k in 0..2 {
+                        assert!(close(rebuilt[(j, k)], es.c[(j, k)], 1e-9), "B·D²·Bᵀ ≈ C");
+                        let expected = if j == k { 1.0 } else { 0.0 };
+                        assert!((identity[(j, k)] - expected).abs() < 1e-9, "BᵀB ≈ I");
+                    }
+                }
+                for j in 0..2 {
+                    reference.d[j] = es.d[j];
+                    for k in 0..2 {
+                        reference.b[j][k] = es.b[(j, k)];
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lazy_refresh_schedule() {
+        let mut es = Cmaes::new(&[1.0; 100], &[1.0; 100]);
+        let threshold = 0.5 / (es.n as f64 * (es.c1 + es.cmu));
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut last_refresh = 0;
+        while es.updates < 20 {
+            let before = (es.updates, es.b.clone(), es.d.clone(), es.eigen_at);
+            for _ in 0..es.lambda {
+                let (k, x) = es.ask(&mut rng).expect("not stopped");
+                es.tell(k, Some(sphere(&x)));
+            }
+            assert_eq!(es.updates, before.0 + 1);
+            if (es.updates - last_refresh) as f64 > threshold {
+                assert_eq!(es.eigen_at, es.updates, "refresh due at update {}", es.updates);
+                last_refresh = es.updates;
+            } else {
+                assert_eq!(es.eigen_at, before.3, "no refresh at update {}", es.updates);
+                assert_eq!(es.b, before.1);
+                assert_eq!(es.d, before.2);
+            }
+        }
+        assert_eq!(last_refresh, 14, "refreshes at updates 7 and 14");
+    }
+
+    #[test]
+    fn rank_order_is_total_and_stable() {
+        let inf = f64::INFINITY;
+        let values = [None, Some(inf), Some(1.0), Some(-inf), Some(0.0), Some(1.0)];
+        assert_eq!(rank(&values), vec![3, 4, 2, 5, 1, 0]);
+    }
+
+    #[test]
+    fn sphere_converges() {
+        let mut es = Cmaes::new(&[1.0; 10], &[1.0; 10]);
+        assert!(minimise(&mut es, sphere, 1, 1e-10, 350).is_some(), "stopped at {:?} after {} steps", es.stop, es.steps);
+    }
+
+    #[test]
+    fn shifted_sphere_converges() {
+        let mut es = Cmaes::new(&[1.0; 10], &[1.0; 10]);
+        let shifted = |x: &DVector<f64>| 1000.0 + sphere(x);
+        assert!(minimise(&mut es, shifted, 1, 1000.0 + 1e-8, 350).is_some(), "stopped at {:?} after {} steps", es.stop, es.steps);
+    }
+
+    #[test]
+    fn step_size_grows() {
+        let mut es = Cmaes::new(&[100.0; 10], &[1e-3; 10]);
+        assert!(minimise(&mut es, sphere, 1, 1e-8, 550).is_some(), "stopped at {:?} after {} steps", es.stop, es.steps);
+    }
+
+    #[test]
+    fn rotated_ellipsoid_converges() {
+        let n = 10;
+        let mut rng = StdRng::seed_from_u64(11);
+        let q = DMatrix::<f64>::from_fn(n, n, |_, _| rng.sample(StandardNormal)).qr().q();
+        let ellipsoid = move |x: &DVector<f64>| {
+            let qx = &q * x;
+            (0..n).map(|i| 10f64.powf(6.0 * i as f64 / (n - 1) as f64) * qx[i] * qx[i]).sum::<f64>()
+        };
+        let mut es = Cmaes::new(&vec![1.0; n], &vec![1.0; n]);
+        assert!(minimise(&mut es, ellipsoid, 1, 1e-8, 1_000).is_some(), "stopped at {:?} after {} steps", es.stop, es.steps);
+    }
+
+    #[test]
+    fn rosenbrock_converges() {
+        let rosenbrock = |x: &DVector<f64>| {
+            (0..x.len() - 1)
+                .map(|i| 100.0 * (x[i + 1] - x[i] * x[i]).powi(2) + (1.0 - x[i]).powi(2))
+                .sum::<f64>()
+        };
+        let mut es = Cmaes::new(&[0.0; 10], &[0.5; 10]);
+        assert!(minimise(&mut es, rosenbrock, 1, 1e-8, 3_000).is_some(), "stopped at {:?} after {} steps", es.stop, es.steps);
+    }
+
+    /// The mean a step would move to if it recombined candidates `picked`, in that order.
+    fn recombined(es: &Cmaes, xs: &[DVector<f64>], picked: &[usize]) -> DVector<f64> {
+        let mut mean = es.mean.clone();
+        for (i, &k) in picked.iter().enumerate() {
+            mean += (&xs[k] - &es.mean) * es.weights[i];
+        }
+        mean
+    }
+
+    #[test]
+    fn mixed_step_recombines_by_rank() {
+        let inf = f64::INFINITY;
+        for (values, picked) in &[
+            ([Some(-inf), Some(0.0), Some(1.0), Some(inf)], [0, 1]),
+            ([Some(0.0), Some(inf), None, None], [0, 1]),
+        ] {
+            let mut es = Cmaes::new(&[0.3], &[0.7]);
+            assert_eq!((es.lambda, es.mu), (4, 2));
+            let mut rng = StdRng::seed_from_u64(5);
+            let xs: Vec<DVector<f64>> = (0..4).map(|_| es.ask(&mut rng).unwrap().1).collect();
+            let expected = recombined(&es, &xs, picked);
+            for (k, &v) in values.iter().enumerate() {
+                es.tell(k, v);
+            }
+            assert_eq!(es.updates, 1);
+            assert!(close(es.mean[0], expected[0], 1e-12), "{:?}: {} vs {}", values, es.mean[0], expected[0]);
+        }
+    }
+
+    #[test]
+    fn too_few_non_missing_values_skip_the_update() {
+        let mut es = Cmaes::new(&[0.3], &[0.7]);
+        let before = state(&es);
+        let histories = (es.best_history.len(), es.median_history.len());
+        let mut rng = StdRng::seed_from_u64(5);
+        step(&mut es, &mut rng, &[Some(1.0), None, None, None]);
+        assert_eq!(state(&es), before);
+        assert_eq!(es.steps, 1);
+        assert_eq!((es.best_history.len(), es.median_history.len()), (histories.0 + 1, histories.1 + 1));
+        assert_eq!(es.stop, None);
+    }
+
+    #[test]
+    fn empty_step_stops() {
+        let inf = f64::INFINITY;
+        for values in &[[None, None, None, None], [Some(inf), Some(inf), Some(inf), Some(inf)]] {
+            let mut es = Cmaes::new(&[0.3], &[0.7]);
+            let before = state(&es);
+            let mut rng = StdRng::seed_from_u64(5);
+            step(&mut es, &mut rng, values);
+            assert_eq!(es.stop, Some(TuningStop::EmptyStep), "{:?}", values);
+            assert_eq!(state(&es), before, "no update was built for {:?}", values);
+        }
+        let mut es = Cmaes::new(&[0.3], &[0.7]);
+        let mut rng = StdRng::seed_from_u64(5);
+        step(&mut es, &mut rng, &[Some(-inf); 4]);
+        assert_eq!(es.stop, None);
+        assert_eq!(es.updates, 1);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic]
+    fn telling_twice_panics() {
+        let mut es = Cmaes::new(&[0.3], &[0.7]);
+        let mut rng = StdRng::seed_from_u64(5);
+        let (k, _) = es.ask(&mut rng).unwrap();
+        es.tell(k, Some(1.0));
+        es.tell(k, Some(2.0));
+    }
+
+    /// Runs whole steps until a stopping rule fires or `max_steps`; returns the stop.
+    fn run_until_stop(es: &mut Cmaes, mut f: impl FnMut(&DVector<f64>) -> f64, seed: u64, max_steps: usize) -> Option<TuningStop> {
+        let mut rng = StdRng::seed_from_u64(seed);
+        while es.steps < max_steps {
+            for _ in 0..es.lambda {
+                let (k, x) = es.ask(&mut rng)?;
+                let value = f(&x);
+                es.tell(k, Some(value));
+            }
+            if es.stop.is_some() {
+                return es.stop;
+            }
+        }
+        None
+    }
+
+    fn h(es: &Cmaes) -> usize {
+        10 + (30.0 * es.n as f64 / es.lambda as f64).ceil() as usize
+    }
+
+    #[test]
+    fn tolfun_fires_on_a_constant_function() {
+        let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
+        assert_eq!(run_until_stop(&mut es, |_| 1.0, 1, 5_000), Some(TuningStop::TolFun));
+        assert!(es.steps >= h(&es), "stopped after {} steps, before h = {}", es.steps, h(&es));
+    }
+
+    #[test]
+    fn tolx_fires_on_a_scaled_sphere() {
+        let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
+        let stop = run_until_stop(&mut es, |x| 1e30 * sphere(x), 1, 20_000);
+        assert_eq!(stop, Some(TuningStop::TolX), "after {} steps", es.steps);
+    }
+
+    #[test]
+    fn stagnation_fires_on_random_values() {
+        let mut es = Cmaes::new(&[1.0; 3], &[1.0; 3]);
+        let mut noise = StdRng::seed_from_u64(99);
+        let stop = run_until_stop(&mut es, |_| noise.gen_range(0.0, 1.0), 1, 2_000);
+        assert_eq!(stop, Some(TuningStop::Stagnation), "after {} steps", es.steps);
+    }
+
+    #[test]
+    fn conditioncov_fires_on_ill_conditioned_c() {
+        let mut es = Cmaes::new(&[1.0, 1.0], &[1.0, 5e-8]);
+        let stop = run_until_stop(&mut es, sphere, 1, 100);
+        assert_eq!(stop, Some(TuningStop::ConditionCov), "after {} steps", es.steps);
+        assert_eq!(es.eigen_at, es.updates, "at the first eigendecomposition");
+        assert_eq!(es.updates, 2);
+    }
+
+    #[test]
+    fn stagnation_median_never_nan() {
+        let inf = f64::INFINITY;
+        assert_eq!(median(&[-inf, inf]), inf);
+        assert_eq!(median(&[inf, -inf, -inf]), -inf);
+        let mut es = Cmaes::new(&[0.3], &[0.7]);
+        let mut rng = StdRng::seed_from_u64(5);
+        for _ in 0..3 {
+            step(&mut es, &mut rng, &[Some(-inf), Some(inf), Some(-inf), Some(inf)]);
+        }
+        assert!(es.best_history.iter().chain(&es.median_history).all(|v| !v.is_nan()));
+        assert_eq!(es.median_history.back(), Some(&inf));
+    }
+
+    #[test]
+    fn rollback_on_overflow() {
+        // (a) A huge σ whose proposed growth overflows, with finite candidates.
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1e-3, 1e-3]);
+        es.sigma = f64::MAX;
+        es.ps = DVector::from_element(2, 10.0 * es.chi_n / 2f64.sqrt());
+        let before = state(&es);
+        let mut rng = StdRng::seed_from_u64(5);
+        let values: Vec<Option<f64>> = (0..es.lambda).map(|k| Some(k as f64)).collect();
+        let xs = step(&mut es, &mut rng, &values);
+        assert!(xs.iter().all(|x| x.iter().all(|v| v.is_finite())), "precondition: finite candidates");
+        assert_eq!(es.stop, Some(TuningStop::Numerical));
+        assert_eq!(state(&es), before);
+        assert!(no_nan(&es));
+
+        // (b) Finite candidates and a finite proposed pc whose outer product overflows C.
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+        es.pc = DVector::from_element(2, 1e156);
+        let before = state(&es);
+        let mut rng = StdRng::seed_from_u64(5);
+        let xs: Vec<DVector<f64>> = (0..es.lambda).map(|_| es.ask(&mut rng).unwrap().1).collect();
+        assert!(xs.iter().all(|x| sphere(x).is_finite()), "precondition: finite values");
+        for (k, x) in xs.iter().enumerate() {
+            es.tell(k, Some(sphere(x)));
+        }
+        assert_eq!(es.stop, Some(TuningStop::Numerical));
+        assert_eq!(state(&es), before);
+        assert!(no_nan(&es));
+
+        // (c) A proposed C with finite entries whose largest eigenvalue overflows, on a refresh.
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+        es.updates = 1;
+        es.eigen_at = 0;
+        let c = DMatrix::<f64>::from_row_slice(2, 2, &[1e308, 9e307, 9e307, 1e308]);
+        let symmetrised = DMatrix::from_fn(2, 2, |i, j| 0.5 * c[(i, j)] + 0.5 * c[(j, i)]);
+        assert!(symmetrised.iter().all(|v| v.is_finite()), "precondition: finite symmetrised C");
+        let eigen = symmetrised.clone().try_symmetric_eigen(f64::EPSILON, 2000).expect("converges");
+        assert!(eigen.eigenvalues.iter().any(|v| !v.is_finite()), "precondition: an infinite eigenvalue");
+        assert!(eigen.eigenvalues.iter().any(|v| v.is_finite() && *v > 0.0), "precondition: a positive eigenvalue");
+        let before = state(&es);
+        let proposal = Proposal { mean: es.mean.clone(), sigma: es.sigma, ps: es.ps.clone(), pc: es.pc.clone(), c };
+        assert_eq!(es.try_commit(proposal), Err(TuningStop::Numerical));
+        assert_eq!(state(&es), before);
+        assert_eq!(es.stop, None);
+    }
+}

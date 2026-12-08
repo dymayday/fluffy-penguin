@@ -8,29 +8,6 @@ fn init_population(population_size: usize, input_size: usize, output_size: usize
     Population::new(population_size, input_size, output_size)
 }
 
-/// returns the indices of the `n` minimum values
-fn _n_argmin(data: &Vec<f32>, n: usize) -> Vec<usize> {
-    assert!(n <= data.len());
-    use std::f32;
-    let mut indices: Vec<usize> = Vec::with_capacity(n);
-    let mut last_min = f32::NEG_INFINITY;
-    for _ in 0..n {
-        let (idx, value) =
-            data.iter()
-                .enumerate()
-                .fold((0, 100.), |(min_idx, min_value), (idx, value)| {
-                    if *value < min_value && *value > last_min {
-                        (idx, *value)
-                    } else {
-                        (min_idx, min_value)
-                    }
-                });
-        last_min = value;
-        indices.push(idx);
-    }
-    indices
-}
-
 /// non-linear problem
 fn model_to_fit(a: f32, b: f32) -> f32 {
     assert!(a >= -1. && a <= 1.);
@@ -38,10 +15,9 @@ fn model_to_fit(a: f32, b: f32) -> f32 {
     (a.powf(2.) + b.powf(2.)).abs() / 2_f32
 }
 
-/// test specimen on 100 data point, and return the mean squared
-/// error of the result
-fn compute_specimen_score(specimen: &Specimen<f32>) -> f32 {
-    let mut specimen = specimen.clone();
+/// Scores a specimen in place (never clone a specimen: that would copy its tuning state) on 100
+/// data points, and returns the mean squared error.
+fn compute_specimen_score(specimen: &mut Specimen<f32>) -> f32 {
     let dataset_size: usize = 100;
     // Build a simple dataset for both inputs
     let dataset_a: Vec<f32> = (0..dataset_size)
@@ -66,153 +42,96 @@ fn compute_specimen_score(specimen: &Specimen<f32>) -> f32 {
 }
 
 
-///
-/// Global algorythm:
-///
-/// // init step
-/// build a set of individuals, with:
-///     - the same ANN topography
-///     - random weights
-///
-/// // evolution stepS
-/// for i in 0..infinity {
-///     
-///     // selection step
-///     apply fitness function on each individual
-///     select `N` best, drop others
-///
-///     // reproduction step
-///     for pair in pairs_in_set {
-///         align each individual genome to each other
-///         merge genomes => new individual
-///     }
-///     select new individuals and drop old ones
-///
-///     // mutation step
-///     if i % (big_number) == 0 {
-///         do structural mutation, ether:
-///             - add a node
-///             - add a connexion
-///             - delete a connexion
-///     } else {
-///         do weight mutation
-///     }
-/// }
-///
-///
-
-
-fn _basic() {
-    let population_size = 10;
-    // build population
-    let mut population = init_population(
-        population_size, // size of population
-        2,               // nb of input node in each ANN
-        1,               // nb of output node in each ANN
-    );
-
-    /* EVOLUTION */
-    loop {
-        /* SELECTION */
-        // Evalute each specimen against test data and then compute the fitness
-        // score of each specimen
-        let scores: Vec<f32> = population
-            .species
-            .iter()
-            .map(|specimen| compute_specimen_score(specimen))
-            .collect();
-
-        // select the best half of the population
-        let bests: Vec<Specimen<f32>> = _n_argmin(&scores, population_size / 2)
-            .iter()
-            .map(|idx| population.species[*idx].clone())
-            .collect();
-
-        /* REPRODUCTION */
-        // build new set
-        let mut new_specimens: Vec<Specimen<f32>> = Vec::new();
-        for i in 0..bests.len() {
-            for j in (i + 1)..bests.len() {
-                new_specimens.push(Specimen::crossover(&bests[i], &bests[j]));
-            }
-        }
-        // drop old set of individuals, and replace it by their offspring
-        population.species = new_specimens;
-
-        /* MUTATION */
-        // ann mutation
-        for specimen in population.species.iter_mut() {
-            specimen.parametric_mutation();
-        }
-
-        println!("{:?}", scores);
-    }
-}
-
-
-/// Fits `model_to_fit` with EANT2: weight tuning every cycle, a structure step every
-/// `cycle_per_structure` cycles. After each structure step, logs the best accepted specimen, the
-/// genome sizes and the timings. Exits with status 1 if the best accepted fitness ever decreases
-/// or fails to improve over generation 1.
+/// Fits `model_to_fit` with EANT2: CMA-ES tunes every specimen's weights until a stopping rule
+/// fires, then `evolve()` takes the structure step. Logs every generation, the lowest error of any
+/// candidate scored so far at exactly 50,000, 100,000 and 200,000 scores, and how each tuning run
+/// ended. Exits with status 1 if the best fitness ever decreases between generations, fails to
+/// improve over generation 1, or if `evolve()` can't advance.
 fn test_exploitation_correctness_on_basic_equation() {
-    use std::time::{Duration, Instant};
+    use std::collections::BTreeMap;
+    use std::time::Instant;
 
     let export: bool = true;
 
     let population_size: usize = 20;
-    let cycle_per_structure: usize = 50;
-    let generations: usize = 200;
+    let min_generations: usize = 10;
+    let min_scores: u64 = 200_000;
+    let checkpoints: [u64; 3] = [50_000, 100_000, 200_000];
     let mut population = init_population(population_size, 2, 1);
 
     let mut first_best: Option<f32> = None;
     let mut prev_best = f32::NEG_INFINITY;
-    let mut score_time = Duration::default();
-    for cycle in 1..=generations * cycle_per_structure {
-        // Try new weights.
+    let mut total_scores: u64 = 0;
+    let mut generation_scores: u64 = 0;
+    // The lowest error of any candidate scored so far, and its value at each checkpoint.
+    let mut lowest_error = f32::INFINITY;
+    let mut at_checkpoint: Vec<Option<f32>> = vec![None; checkpoints.len()];
+    // How tuning runs ended, each specimen counted once: the specimens noted here are tallied
+    // the next time the population is tuned.
+    let mut stops: BTreeMap<String, usize> = BTreeMap::new();
+    let mut noted: Vec<usize> = (0..population_size).collect();
+    let mut generation: usize = 0;
+    let run_start = Instant::now();
+    let mut generation_start = Instant::now();
+
+    while generation < min_generations || total_scores < min_scores {
+        // Hand out the next weights to try.
         population.exploitation();
 
-        let start = Instant::now();
-        let scores: Vec<f32> = population
+        // Score, in place, every specimen still tuning. High fitness is better.
+        let errors: Vec<f32> = population
             .species
-            .par_iter()
+            .par_iter_mut()
+            .filter(|specimen| !specimen.is_tuned())
             .map(|specimen| {
                 let score: f32 = 100.0 * compute_specimen_score(specimen);
-                if score.is_finite() && score < 999.0 {
-                    score
-                } else {
-                    999.0
-                }
+                let score = if score.is_finite() && score < 999.0 { score } else { 999.0 };
+                specimen.fitness = -score;
+                score
             })
             .collect();
-        score_time += start.elapsed();
-
-        // High score needs to represent a better fitness.
-        for (specimen, score) in population.species.iter_mut().zip(&scores) {
-            specimen.fitness = -score;
+        for error in errors {
+            total_scores += 1;
+            generation_scores += 1;
+            lowest_error = lowest_error.min(error);
+            for (checkpoint, value) in checkpoints.iter().zip(at_checkpoint.iter_mut()) {
+                if total_scores == *checkpoint {
+                    *value = Some(lowest_error);
+                }
+            }
         }
 
-        if cycle % cycle_per_structure == 0 {
-            let start = Instant::now();
-            population.evolve();
-            let us_per_evolve = start.elapsed().as_secs_f64() * 1e6;
-            let us_per_score =
-                score_time.as_secs_f64() * 1e6 / (cycle_per_structure * population_size) as f64;
-            score_time = Duration::default();
+        if population.is_tuned() {
+            for &i in &noted {
+                let stop = population.species[i].tuning_stop().expect("tuned");
+                *stops.entry(format!("{:?}", stop)).or_insert(0) += 1;
+            }
 
-            let generation = cycle / cycle_per_structure;
+            let before = population.generation_counter;
+            population.evolve();
+            if population.generation_counter == before {
+                eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
+                std::process::exit(1);
+            }
+            generation += 1;
+            noted = (0..population.species.len()).filter(|&i| !population.species[i].is_tuned()).collect();
+
             let best = &population.species[0];
             let lengths: Vec<usize> = population.species.iter().map(|s| s.ann.genome.len()).collect();
             println!(
-                "gen {:>4} best_fitness {:.6} best_error {:.6} best_len {} mean_len {:.1} max_len {} us_per_score {:.1} us_per_evolve {:.1}",
+                "gen {:>4} best_fitness {:.6} best_error {:.6} best_len {} mean_len {:.1} max_len {} scores {} total_scores {} ms {:.0}",
                 generation,
                 best.fitness,
                 -best.fitness,
                 best.ann.genome.len(),
                 lengths.iter().sum::<usize>() as f32 / lengths.len() as f32,
                 lengths.iter().max().unwrap(),
-                us_per_score,
-                us_per_evolve,
+                generation_scores,
+                total_scores,
+                generation_start.elapsed().as_secs_f64() * 1e3,
             );
+            generation_scores = 0;
+            generation_start = Instant::now();
 
             if first_best.is_none() {
                 first_best = Some(best.fitness);
@@ -229,8 +148,18 @@ fn test_exploitation_correctness_on_basic_equation() {
     }
 
     let final_error = -population.species[0].fitness;
-    // 100 x MSE of the best accepted specimen.
+    // 100 x MSE of the best specimen.
     println!("final best_error {:.6}", final_error);
+    for (checkpoint, value) in checkpoints.iter().zip(&at_checkpoint) {
+        println!("lowest_error_at {} {:.6}", checkpoint, value.expect("the run passes every checkpoint"));
+    }
+    println!("tuning_stops {:?}", stops);
+    println!(
+        "total_scores {} final_len {} wall_s {:.2}",
+        total_scores,
+        population.species[0].ann.genome.len(),
+        run_start.elapsed().as_secs_f64()
+    );
 
     let first_error = -first_best.expect("at least one generation ran");
     if !(final_error < first_error) {

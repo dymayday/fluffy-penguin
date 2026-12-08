@@ -12,6 +12,7 @@ serde = "1.0.90"
 serde_derive = "1.0.90"
 bincode = "1.1.3"
 fnv = "1.0.6"
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # Only the examples run things in parallel.

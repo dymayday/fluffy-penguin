@@ -18,6 +18,10 @@ const DATASET_ROOT_PATH: &str = "tmp/mnist/";
 
 const ROWS: usize = 28;
 const COLS: usize = 28;
+/// The images are shrunk to 7×7 (averaging 4×4 blocks): CMA-ES keeps an n×n covariance matrix per
+/// specimen, so networks should stay at a few hundred weights.
+const SMALL_SIDE: usize = 7;
+const INPUT_SIZE: usize = SMALL_SIDE * SMALL_SIDE;
 const LABEL_SIZE: usize = 10;
 const DATASET_SIZE: usize = 1_000;
 const TEST_DATASET_SIZE: usize = 1_000;
@@ -86,18 +90,33 @@ fn load_dataset() -> MnistDataset {
 
 /// This score function is a first dumb implementation, and means pretty much nothing in its current state.
 /// It needs a lot of work in my opinion.
+/// The 28×28 image averaged over 4×4 blocks into 7×7.
+fn downscale(img: &[f32; ROWS * COLS]) -> [f32; INPUT_SIZE] {
+    let block = ROWS / SMALL_SIDE;
+    let mut small = [0_f32; INPUT_SIZE];
+    for y in 0..SMALL_SIDE {
+        for x in 0..SMALL_SIDE {
+            let mut sum = 0.0;
+            for dy in 0..block {
+                for dx in 0..block {
+                    sum += img[(y * block + dy) * COLS + x * block + dx];
+                }
+            }
+            small[y * SMALL_SIDE + x] = sum / (block * block) as f32;
+        }
+    }
+    small
+}
+
+
+/// Scores a specimen in place (never clone a specimen: that would copy its tuning state): the
+/// number of correctly classified images.
 fn compute_specimen_score(
-    specimen: &Specimen<f32>,
-    train_imgs: &[[f32; ROWS * COLS]; DATASET_SIZE],
+    specimen: &mut Specimen<f32>,
+    train_imgs: &[[f32; INPUT_SIZE]],
     train_labels: &[[f32; LABEL_SIZE]; DATASET_SIZE],
 ) -> f32 {
-    let mut specimen = specimen.clone();
     let mut fitness = 0_f32;
-
-    // compute the squared difference between the spcimen ANN output and the model to fit
-    // for each data point
-    // let mut squared_errors: Vec<f32> = Vec::with_capacity(DATASET_SIZE * LABEL_SIZE);
-
     for (inputs, labels) in train_imgs.iter().zip(train_labels.iter()) {
         specimen.update_input(inputs);
         let specimen_output = specimen.evaluate();
@@ -105,120 +124,73 @@ fn compute_specimen_score(
         let model_argmax = utils::argmax(labels);
         let ann_argmax = utils::argmax(&specimen_output);
 
-        // let resp: f32;
         if model_argmax.0 == ann_argmax.0 {
-            // resp = 1.0;
             fitness += 1.0;
         }
-        // } else {
-        //     resp = 0.0;
-        // }
-        // squared_errors.push(resp);
-
-        // // Gathering the right answer.
-        // let model_output: Vec<f32> = labels.to_vec();
-        //
-        // // And compare it with the output computedd by our ANN.
-        // for e in 0..LABEL_SIZE {
-        //     // squared_errors.push((model_output[e] * 250.0 - specimen_output[e]).powf(2.0));
-        //     let resp: f32;
-        //     if specimen_output[e] > 1.0 {
-        //         resp = 1.0;
-        //     } else {
-        //         resp = 0.0;
-        //     }
-        //     squared_errors.push( (model_output[e] - resp).powf(2.0) );
-        // }
     }
-
-
-    // // return the RMSE
-    // let error_sum = squared_errors.iter().fold(0., |sum, err| sum + err);
-    // error_sum / (dataset_size as f32)
     fitness
 }
 
 
 /// This is where the magic takes place.
 fn train_model(md: &MnistDataset) {
-    use std::cmp::Ordering;
-
-    let train_imgs = md.train_imgs;
+    let train_imgs: Vec<[f32; INPUT_SIZE]> = md.train_imgs.iter().map(downscale).collect();
     let train_labels = md.train_labels;
 
     let population_size: usize = 32;
-    let input_size: usize = ROWS * COLS;
     let output_size: usize = 10;
+    let generation_stop: usize = 1_000;
 
-    let mut generation_counter: usize = 0;
-    let cycle_per_structure: usize = 250;
-    let cycle_stop: usize = 1_000_000;
-
-    let mut population: Population<f32> =
-        Population::new(population_size, input_size, output_size);
+    let mut population: Population<f32> = Population::new(population_size, INPUT_SIZE, output_size);
 
     // Prints the header of our scoring implementation
     println!(
         "[{:>5}], \t{:>10}  , \t{:>10} , \t{:>10}",
-        "counter", "best", "mean", "worst",
+        "generation", "best", "mean", "worst",
     );
 
-
-    for _ in 0..cycle_stop {
-        generation_counter += 1;
-
-        // Try new weights.
-        population.exploitation();
-
-        let scores: Vec<f32> = population
-            .species
-            .par_iter()
-            .map(|specimen| compute_specimen_score(specimen, &train_imgs, &train_labels))
-            .collect();
-
-        // Update fitness of each specimen.
+    while population.generation_counter < generation_stop {
+        // Hand out the next weights to try, then score, in place, every specimen still tuning.
         // High score needs to represent a better fitness.
-        for i in 0..population_size {
-            population.species[i].fitness = scores[i];
+        population.exploitation();
+        population
+            .species
+            .par_iter_mut()
+            .filter(|specimen| !specimen.is_tuned())
+            .for_each(|specimen| specimen.fitness = compute_specimen_score(specimen, &train_imgs, &train_labels));
+
+        if !population.is_tuned() {
+            continue;
         }
 
-        // Structure step.
-        if generation_counter % cycle_per_structure == 0 {
-            population.evolve();
+        // Every specimen has finished tuning: log the settled scores, then take the structure step.
+        let scores: Vec<f32> = population.species.iter().map(|s| s.fitness).filter(|f| !f.is_nan()).collect();
+        if !scores.is_empty() {
+            let best = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let worst = scores.iter().cloned().fold(f32::INFINITY, f32::min);
+            let mean: f32 = scores.iter().sum::<f32>() / scores.len() as f32;
+            println!(
+                "[{:>5}], \t{:.6} , \t{:.6}, \t{:.6}",
+                population.generation_counter, best, mean, worst,
+            );
         }
 
+        let before = population.generation_counter;
+        population.evolve();
+        if population.generation_counter == before {
+            eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
+            std::process::exit(1);
+        }
 
-        let worst_score = scores
-            .iter()
-            .min_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Greater))
-            .unwrap();
-        let mean_score: f32 = scores.iter().sum::<f32>() / population_size as f32;
-        let best_score = scores
-            .iter()
-            .max_by(|x, y| x.partial_cmp(y).unwrap_or(Ordering::Greater))
-            .unwrap();
-
-        println!(
-            "[{:>5}], \t{:.6} , \t{:.6}, \t{:.6}",
-            generation_counter, best_score, mean_score, worst_score,
-        );
-
-        if generation_counter % 500 == 0 {
+        // Save right after evolve(): every specimen then holds its best weights.
+        if population.generation_counter % 10 == 0 {
             population
                 .save_to_file(&format!(
                     "tmp/mnist/mnist_population_save_{:04}.bc",
-                    generation_counter
+                    population.generation_counter
                 ))
                 .unwrap_or_else(|_| panic!("Fail to save MNIST's Population."));
         }
-        // if *best_score <= 0.0020 {
-        // // if *best_score <= 500.0 {
-        //     println!("Saving Population and exitting...");
-        //     population.render("tmp/mnist/viz", false, false);
-        //     population.save_to_file("tmp/mnist/mnist_population_save.bc")
-        //         .unwrap_or_else(|_| panic!("Fail to save MNIST's Population."));
-        //     break;
-        // }
     }
 }
 
