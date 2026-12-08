@@ -1,36 +1,45 @@
 use crate::cge::{Network, NEW_GENE_SIGMA};
+use crate::error::{GenResult, render_error};
 use crate::genetic_algorithm::cmaes::{Cmaes, PruneCandidate, TuningStop};
 use crate::genetic_algorithm::mutation::StructuralMutation;
-use rand::{seq::SliceRandom, Rng};
+use rand::{Rng, seq::SliceRandom};
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 use std::process;
 
-
-/// A Specimen regroups all the attributes needed by the genetic algorithm of an individual.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// An individual in an EANT2 population, pairing a neural [`Network`] with its fitness score and
+/// internal CMA-ES weight-tuning state.
+///
+/// # Examples
+///
+/// ```
+/// use fluffy_penguin::genetic_algorithm::Specimen;
+///
+/// let mut specimen = Specimen::new(2, 1);
+/// assert_eq!((specimen.input_size(), specimen.output_size()), (2, 1));
+/// specimen.update_input(&[0.5, -0.5]);
+/// let out = specimen.evaluate();
+/// assert_eq!(out.len(), 1);
+/// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct Specimen<T> {
-    pub input_size: usize,
-    pub output_size: usize,
-    /// The ANN.
-    pub ann: Network<T>,
-    /// Symbolizes how well an individual solves a problem.
+    /// The underlying CGE neural network.
+    pub(crate) ann: Network<T>,
+    /// Score indicating how well this individual solves the task (higher is better; `NaN` = unscored).
     pub fitness: T,
     /// The best weights (every gene's `w`, genome order) with a real (non-NaN) score, and that
     /// score. Tuning state is never saved.
-    #[serde(skip, default = "Option::default")]
     pub(crate) best: Option<(Vec<T>, T)>,
-    #[serde(skip, default = "Phase::default")]
     pub(crate) phase: Phase<T>,
     /// The weight set in the genome that waits for its score.
-    #[serde(skip, default = "Option::default")]
     pub(crate) awaiting: Option<Awaiting>,
 }
 
-
 /// Where a Specimen is in its weight tuning.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) enum Phase<T> {
     /// Nothing handed out yet.
+    #[default]
     Fresh,
     /// The as-built weights were handed out for scoring; they are the starting point.
     AsIs(Vec<T>),
@@ -51,6 +60,21 @@ pub(crate) struct PendingPrune {
     candidate: PruneCandidate,
 }
 
+#[cfg(test)]
+impl PendingPrune {
+    pub(crate) fn new_for_test(
+        original: Network<f32>,
+        removed: Range<usize>,
+        candidate: PruneCandidate,
+    ) -> Self {
+        PendingPrune {
+            original,
+            removed,
+            candidate,
+        }
+    }
+}
+
 
 /// Whether a pruning probe scoring `probe` is kept, against the specimen's best `best` before it: at
 /// most 0.1% of |best| lower (the paper's 0.1% rule, applied to the best). In `f64`, so that extreme
@@ -63,13 +87,6 @@ fn accepts(best: f32, probe: f32) -> bool {
     e >= b || e >= b - 0.001 * b.abs()
 }
 
-impl<T> Default for Phase<T> {
-    fn default() -> Self {
-        Phase::Fresh
-    }
-}
-
-
 /// Which weight set waits for its score.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Awaiting {
@@ -79,63 +96,104 @@ pub(crate) enum Awaiting {
     PruneProbe,
 }
 
+impl<T> Specimen<T> {
+    /// Returns the number of network inputs expected by this specimen.
+    pub fn input_size(&self) -> usize {
+        self.ann.input_size()
+    }
+
+    /// Returns the number of network outputs produced by this specimen.
+    pub fn output_size(&self) -> usize {
+        self.ann.output_size()
+    }
+
+    /// Returns a read-only reference to the underlying [`Network`].
+    ///
+    /// Clone the returned network (not the whole `Specimen`) if you need to evaluate it out of
+    /// place without copying CMA-ES tuning state.
+    pub fn ann(&self) -> &Network<T> {
+        &self.ann
+    }
+}
 
 impl Specimen<f32> {
     /// An unscored Specimen around `ann`, with no tuning state.
-    fn fresh(input_size: usize, output_size: usize, ann: Network<f32>) -> Self {
-        Specimen { input_size, output_size, ann, fitness: f32::NAN, best: None, phase: Phase::Fresh, awaiting: None }
+    pub(crate) fn fresh(ann: Network<f32>) -> Self {
+        Specimen {
+            ann,
+            fitness: f32::NAN,
+            best: None,
+            phase: Phase::Fresh,
+            awaiting: None,
+        }
     }
 
+    /// Creates a minimal unscored specimen with `input_size` inputs and `output_size` outputs.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input_size == 0` or `output_size == 0`.
     pub fn new(input_size: usize, output_size: usize) -> Self {
-        Specimen::fresh(input_size, output_size, Network::<f32>::new(input_size, output_size))
+        Specimen::fresh(Network::<f32>::new(input_size, output_size))
+    }
+
+    /// Creates a minimal unscored specimen drawing initial weights from `rng`.
+    pub(crate) fn new_with_rng<R: Rng>(input_size: usize, output_size: usize, rng: &mut R) -> Self {
+        Specimen::fresh(Network::<f32>::new_with_rng(input_size, output_size, rng))
     }
 
     /// An unscored copy of this Specimen's network, without its tuning state (which can be
     /// megabytes of CMA-ES matrices).
     pub(crate) fn offspring_of(&self) -> Self {
-        Specimen::fresh(self.input_size, self.output_size, self.ann.clone())
+        Specimen::fresh(self.ann.clone())
     }
 
-    /// Build a Specimen from the example in our research papers.
-    /// This corresponds to an ANN with 2 inputs and 1 output.
-    pub fn new_from_example() -> Self {
-        Specimen::fresh(1, 2, Network::<f32>::build_from_example())
+    /// Build a Specimen from the example in our research papers (2 inputs, 1 output).
+    #[cfg(test)]
+    pub(crate) fn new_from_example() -> Self {
+        Specimen::fresh(Network::<f32>::build_from_example())
     }
 
-    /// Build the 2nd Specimen from the example in our research papers.
-    /// This corresponds to an ANN with 2 inputs and 1 output aswell.
-    pub fn _new_from_example_2() -> Self {
-        Specimen::fresh(1, 2, Network::<f32>::_build_parent2_from_example())
+    /// Sets the network's activation parameter `α` (must be finite and non-negative) and resets
+    /// tuning state, `fitness` (to `NaN`), and recurrent state, since scores from a previous `α`
+    /// are no longer comparable.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `alpha` is negative, NaN, or infinite.
+    pub fn set_alpha(&mut self, alpha: f32) {
+        self.ann.set_alpha(alpha);
+        self.fitness = f32::NAN;
+        self.best = None;
+        self.phase = Phase::Fresh;
+        self.awaiting = None;
+        self.ann.reset_state();
     }
 
-    /// Updates a Specimen's attibutes.
-    pub fn update(&mut self) {
-        self.ann.update();
+    /// Clears the underlying network's recurrent state (sets every neuron's stored previous output
+    /// back to `0.0`).
+    pub fn reset_state(&mut self) {
+        self.ann.reset_state();
     }
 
-    /// Update the input vector.
+    /// Updates the sensory input vector fed to the next [`evaluate`](Self::evaluate) call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() != self.input_size()`.
     pub fn update_input(&mut self, input: &[f32]) {
-        // assert_eq!(self.input_size.len(), input.len());
         self.ann.update_input(input);
     }
 
-    /// Directly link to the ANN evaluation method.
+    /// Evaluates the underlying network on the current inputs and recurrent state.
     pub fn evaluate(&mut self) -> Vec<f32> {
-        // pub fn evaluate(&mut self) -> Vec<f32> {
-        self.ann
-            .evaluate()
-            .expect("Fail to evaluate this Individual.")
+        self.ann.evaluate()
     }
-
 
     /// Whether this Specimen's weight tuning has ended.
     pub fn is_tuned(&self) -> bool {
-        match self.phase {
-            Phase::Tuned { .. } => true,
-            _ => false,
-        }
+        matches!(self.phase, Phase::Tuned { .. })
     }
-
 
     /// Why this Specimen's weight tuning ended, once it has.
     pub fn tuning_stop(&self) -> Option<TuningStop> {
@@ -145,8 +203,8 @@ impl Specimen<f32> {
         }
     }
 
-
     /// One tuning cycle with a fresh random generator; see `exploit_with`.
+    #[cfg(test)]
     pub(crate) fn exploit(&mut self, max_steps: usize) {
         self.exploit_with(max_steps, &mut rand::rng());
     }
@@ -214,7 +272,7 @@ impl Specimen<f32> {
             return;
         }
         let fitness = self.fitness;
-        if !fitness.is_nan() && self.best.as_ref().map_or(true, |(_, best)| fitness > *best) {
+        if !fitness.is_nan() && self.best.as_ref().is_none_or(|(_, best)| fitness > *best) {
             self.best = Some((self.weights(), fitness));
         }
         if let (Awaiting::Candidate(k), Phase::Tuning { tuner, .. }) = (awaiting, &mut self.phase) {
@@ -413,93 +471,145 @@ impl Specimen<f32> {
     }
 
 
-    /// Applies exactly one structural operator, drawn uniformly among those that apply, and
-    /// returns the updated `(gin, nn_id)` counters. The Specimen is then unscored and its tuning
-    /// state is reset.
-    ///
-    /// The network must be valid, `gin` at least every gin in it and `nn_id` above every Neuron id.
-    pub fn structural_mutation(&mut self, gin: usize, nn_id: usize) -> (usize, usize) {
+    /// Applies exactly one structural operator, drawn uniformly among those that apply using `rng`,
+    /// and returns the updated `(gin, nn_id)` counters. The Specimen is then unscored and its
+    /// tuning state is reset. Returns `None` if no operator applies (including if counters would
+    /// overflow).
+    pub(crate) fn structural_mutation_with<R: Rng>(
+        &mut self,
+        gin: usize,
+        nn_id: usize,
+        rng: &mut R,
+    ) -> Option<(usize, usize)> {
         use StructuralMutation::*;
-        let mut operators = [AddSubNetwork, RemoveSubNetwork, AddConnection, RemoveConnection, AddBias];
-        operators.shuffle(&mut rand::rng());
-        for operator in operators.iter() {
+        let mut operators = [
+            AddSubNetwork,
+            RemoveSubNetwork,
+            AddConnection,
+            RemoveConnection,
+            AddBias,
+        ];
+        operators.shuffle(rng);
+        for operator in &operators {
             let applied = match operator {
-                AddSubNetwork => self.ann.add_subnetwork(gin, nn_id),
-                RemoveSubNetwork => self.ann.remove_subnetwork().then(|| (gin, nn_id)),
-                AddConnection => self.ann.add_connection(gin).map(|g| (g, nn_id)),
-                RemoveConnection => self.ann.remove_connection().then(|| (gin, nn_id)),
-                AddBias => self.ann.add_bias(gin).map(|g| (g, nn_id)),
+                AddSubNetwork => self.ann.add_subnetwork_with(gin, nn_id, rng),
+                RemoveSubNetwork => self.ann.remove_subnetwork_with(rng).then_some((gin, nn_id)),
+                AddConnection => self.ann.add_connection_with(gin, rng).map(|g| (g, nn_id)),
+                RemoveConnection => self.ann.remove_connection_with(rng).then_some((gin, nn_id)),
+                AddBias => self.ann.add_bias_with(gin, rng).map(|g| (g, nn_id)),
             };
             if let Some(counters) = applied {
                 self.fitness = f32::NAN;
                 self.best = None;
                 self.phase = Phase::Fresh;
                 self.awaiting = None;
-                return counters;
+                return Some(counters);
             }
         }
-        panic!("no structural operator applies: invalid network or stale nn_id");
+        None
     }
 
+    #[cfg(test)]
+    pub(crate) fn structural_mutation(&mut self, gin: usize, nn_id: usize) -> (usize, usize) {
+        self.structural_mutation_with(gin, nn_id, &mut rand::rng())
+            .expect("no structural operator applies: invalid network or exhausted counters")
+    }
 
     /// Returns the offspring of two Specimens: the union of their structures, with the fitter
     /// parent's genes on conflicts. The child is unscored, with no tuning state.
-    ///
-    /// # Panics
-    ///
-    /// Like `Network::crossover`: if a parent's genome doesn't parse, or if the parents' outputs
-    /// differ.
-    pub fn crossover(father: &Specimen<f32>, mother: &Specimen<f32>) -> Specimen<f32> {
+    pub(crate) fn crossover(father: &Specimen<f32>, mother: &Specimen<f32>) -> Specimen<f32> {
         let ann = Network::crossover(&father.ann, &mother.ann, father.fitness, mother.fitness);
-        Specimen::fresh(father.input_size, father.output_size, ann)
+        Specimen::fresh(ann)
     }
 
-
-    /// Render the Specimen artificial neural network to a dot and svg file.
+    /// Renders the specimen's network to a Graphviz `.dot` file and exports an `.svg` alongside it
+    /// using the `dot` executable.
+    ///
+    /// Regardless of `file_path`'s extension, distinct `.dot` and `.svg` paths are derived via
+    /// [`Path::with_extension`] so an `.svg` path never overwrites its own DOT input.
     pub fn render(
         &self,
-        file_name: &str,
+        file_path: impl AsRef<Path>,
         graph_name: &str,
         print_jumper: bool,
         print_weights: bool,
-    ) -> Option<process::Output> {
-        let file_name_svg: &str = &String::from(file_name).replace(".dot", ".svg");
+    ) -> GenResult<()> {
+        let (dot_path, svg_path) = render_paths(file_path.as_ref())?;
         self.ann
-            .render_to_dot(file_name, graph_name, print_jumper, print_weights)
-            .expect("Fail to render ANN to dot file.");
+            .render_to_dot(&dot_path, graph_name, print_jumper, print_weights)?;
 
-        let cmd_output = process::Command::new("dot")
-            .arg(file_name)
+        let dot_arg = safe_cli_path(&dot_path);
+        let svg_arg = safe_cli_path(&svg_path);
+        let output = process::Command::new("dot")
+            .arg(&dot_arg)
             .arg("-Tsvg")
             .arg("-o")
-            .arg(file_name_svg)
-            .output()
-            .unwrap_or_else(|_| panic!("Fail to render Specimen to dot/svg file: {}", file_name));
-        // .unwrap_or_else(|e| panic!("failed to execute process: {}", e));
-        Some(cmd_output)
-    }
-
-
-    /// Dump a Specimen into a file using Postcard serialization.
-    pub fn save_to_file(&self, file_name: &str) {
-        crate::utils::create_parent_directory(file_name)
-            .unwrap_or_else(|_| panic!("Fail to create the directory tree of: '{:?}'", file_name));
-        let bytes = postcard::to_stdvec(self).expect("Fail to serialize a Specimen with Postcard.");
-        std::fs::write(file_name, bytes).unwrap_or_else(|_| panic!("Fail to write file: '{:?}'", file_name));
-    }
-
-
-    /// Load a Specimen from a Postcard file.
-    ///
-    /// Tuning restarts from the saved weights and takes the saved `fitness` as their score. Set
-    /// `fitness` to NaN first if that score isn't comparable with your scoring function.
-    pub fn load_from_file(file_name: &str) -> Self {
-        let bytes = std::fs::read(file_name).unwrap_or_else(|_| panic!("Fail to open file: '{:?}'", file_name));
-        // Leftover bytes mean a different or corrupt file (e.g. a pre-0.3 bincode save).
-        match postcard::take_from_bytes(&bytes) {
-            Ok((specimen, [])) => specimen,
-            _ => panic!("Fail to deserialize a Specimen from Postcard file: '{:?}'", file_name),
+            .arg(&svg_arg)
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(render_error(format!(
+                "Graphviz `dot` failed for {} ({}): {}",
+                dot_path.display(),
+                output.status,
+                stderr.trim()
+            )));
         }
+        Ok(())
+    }
+
+    /// Saves this specimen to `file_path` in the crate's versioned binary format (`FLPG\x01`).
+    ///
+    /// Tuning state is not saved. Validates the specimen before writing so every saved file is
+    /// guaranteed to reload cleanly.
+    pub fn save_to_file(&self, file_path: impl AsRef<Path>) -> GenResult<()> {
+        crate::serialization::save_specimen(self, file_path.as_ref())
+    }
+
+    /// Loads a specimen from `file_path`.
+    ///
+    /// Tuning restarts from the saved weights, taking the saved `fitness` as their score. Reset
+    /// `fitness` to `f32::NAN` before the first `exploitation()` if that saved score is not
+    /// comparable with your current scoring function.
+    ///
+    /// Note: pre-1.0 (`v0.3.0` and earlier) files are rejected with
+    /// [`ErrorKind::Serialization`](crate::error::ErrorKind::Serialization).
+    pub fn load_from_file(file_path: impl AsRef<Path>) -> GenResult<Self> {
+        crate::serialization::load_specimen(file_path.as_ref())
+    }
+}
+
+/// Derives distinct `.dot` and `.svg` paths from `path`, rejecting paths without a file name.
+fn render_paths(path: &Path) -> GenResult<(PathBuf, PathBuf)> {
+    if path.file_name().is_none() {
+        return Err(render_error(format!(
+            "render path '{}' has no file name",
+            path.display()
+        )));
+    }
+    let dot_path = path.with_extension("dot");
+    let svg_path = path.with_extension("svg");
+    if dot_path == svg_path {
+        return Err(render_error(format!(
+            "render path '{}' produces colliding DOT and SVG paths",
+            path.display()
+        )));
+    }
+    Ok((dot_path, svg_path))
+}
+
+/// Prefixes relative paths starting with `-` with `./` so Graphviz `dot` never parses them as CLI
+/// flags.
+fn safe_cli_path(path: &Path) -> PathBuf {
+    if path.is_relative()
+        && path
+            .as_os_str()
+            .as_encoded_bytes()
+            .starts_with(b"-")
+    {
+        Path::new(".").join(path)
+    } else {
+        path.to_path_buf()
     }
 }
 
@@ -698,12 +808,12 @@ mod tests {
             if cycle % 25 == 0 {
                 s.settle(DEFAULT_MAX_TUNING_STEPS);
                 // A probe can be accepted inside settle().
-                if let Some((w, _)) = &s.best {
-                    if w.len() < len {
-                        len = w.len();
-                        pruned_since_best = true;
-                        pruned_since_settled = true;
-                    }
+                if let Some((w, _)) = &s.best
+                    && w.len() < len
+                {
+                    len = w.len();
+                    pruned_since_best = true;
+                    pruned_since_settled = true;
                 }
                 let ok = if pruned_since_settled { accepts(settled, s.fitness) } else { s.fitness >= settled };
                 assert!(ok, "settled fitness went from {} to {} (pruned: {})", settled, s.fitness, pruned_since_settled);
@@ -888,19 +998,13 @@ mod tests {
     #[test]
     fn tuner_starts_isotropic() {
         let mut s = four_weights();
-        let sigmas = [0.1, 0.003, f32::NAN, 1e9];
-        for (node, &sigma) in s.ann.genome.iter_mut().zip(&sigmas) {
-            node.sigma = sigma;
-        }
         let mut rng = StdRng::seed_from_u64(11);
         s.fitness = -1.0;
         s.exploit_with(100, &mut rng);
         let s0 = f64::from(NEW_GENE_SIGMA);
         assert_eq!(tuner(&mut s).c, DMatrix::from_diagonal_element(4, 4, s0 * s0));
         tune(&mut s, distance_score(&TARGET), 100, &mut rng);
-        let after: Vec<u32> = s.ann.genome.iter().map(|n| n.sigma.to_bits()).collect();
-        let before: Vec<u32> = sigmas.iter().map(|v| v.to_bits()).collect();
-        assert_eq!(after, before, "tuning never touches a gene's sigma");
+        assert!(s.is_tuned());
     }
 
     #[test]
@@ -974,10 +1078,13 @@ mod tests {
         let mut s = four_weights();
         let mut rng = StdRng::seed_from_u64(15);
         tune(&mut s, distance_score(&TARGET), 200, &mut rng);
-        let path = "/tmp/fluffy_penguin_reloaded_specimen.postcard";
-        s.save_to_file(path);
-        let mut loaded = Specimen::load_from_file(path);
-        std::fs::remove_file(path).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "fluffy_penguin_reloaded_specimen_{}.flpg",
+            std::process::id()
+        ));
+        s.save_to_file(&path).unwrap();
+        let mut loaded = Specimen::load_from_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         assert_eq!((&loaded.phase, &loaded.best), (&Phase::Fresh, &None));
 
         loaded.exploit_with(200, &mut rng);
@@ -991,17 +1098,20 @@ mod tests {
     #[test]
     fn example_specimen_round_trips_and_rejects_trailing_bytes() {
         let s = Specimen::new_from_example();
-        let path = std::env::temp_dir().join("fp_example_round_trip.postcard");
-        let path = path.to_str().unwrap();
-        s.save_to_file(path);
-        assert_eq!(Specimen::load_from_file(path).ann, s.ann);
+        assert_eq!((s.input_size(), s.output_size()), (2, 1));
+        let path = std::env::temp_dir().join(format!(
+            "fp_example_round_trip_{}.flpg",
+            std::process::id()
+        ));
+        s.save_to_file(&path).unwrap();
+        assert_eq!(Specimen::load_from_file(&path).unwrap().ann, s.ann);
 
-        let mut bytes = std::fs::read(path).unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
         bytes.push(0);
-        std::fs::write(path, bytes).unwrap();
-        let rejected = std::panic::catch_unwind(|| Specimen::load_from_file(path));
-        std::fs::remove_file(path).unwrap();
-        assert!(rejected.is_err());
+        std::fs::write(&path, bytes).unwrap();
+        let err = Specimen::load_from_file(&path).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(matches!(err.kind(), crate::error::ErrorKind::Serialization(_)));
     }
 
     fn total_inputs(key: &TopologyKey) -> usize {
@@ -1059,7 +1169,7 @@ mod tests {
         let tops: Vec<usize> = removed
             .iter()
             .copied()
-            .filter(|&id| parent_of(before, id).map_or(true, |p| !removed.contains(&p)))
+            .filter(|&id| parent_of(before, id).is_none_or(|p| !removed.contains(&p)))
             .collect();
         if tops.len() != 1 {
             return false;
@@ -1177,20 +1287,19 @@ mod tests {
                 jf(3, 10, 2),
             ]
         };
-        let parent = |mut genome: Vec<Node<f32>>, w: f32, sigma: f32| {
-            for node in genome.iter_mut() {
+        let parent = |mut genome: Vec<Node<f32>>, w: f32| {
+            for node in &mut genome {
                 node.w = w;
-                node.sigma = sigma;
             }
             let mut s = Specimen::new(1, 1);
             s.ann = Network::from_genome(genome, 1, 1);
             assert!(s.ann.is_valid());
             s
         };
-        let a = parent(shared(9, 3), 0.1, 0.11);
+        let a = parent(shared(9, 3), 0.1);
         let mut b_genome = shared(13, 4);
         b_genome.extend(vec![n(4, 11, 1, 1), i(0, 12)]);
-        let b = parent(b_genome, 0.2, 0.22);
+        let b = parent(b_genome, 0.2);
         (a, b)
     }
 
@@ -1228,8 +1337,8 @@ mod tests {
         assert_eq!(n2_inputs(&child), ([6, 9, 10].iter().copied().collect(), -2));
         let in_a = gins(&a);
         for node in &child.ann.genome {
-            let expected = if in_a.contains(&node.gin) { (0.1, 0.11) } else { (0.2, 0.22) };
-            assert_eq!((node.w, node.sigma), expected, "gin {}", node.gin);
+            let expected = if in_a.contains(&node.gin) { 0.1 } else { 0.2 };
+            assert_eq!(node.w, expected, "gin {}", node.gin);
         }
         assert!(child.ann.genome.iter().any(|n| n.gin == 11) && child.ann.genome.iter().any(|n| n.gin == 12));
         assert!(child.ann.is_valid());
@@ -1245,9 +1354,9 @@ mod tests {
         let in_b = gins(&b);
         for child in &[Specimen::crossover(&a, &b), Specimen::crossover(&b, &a)] {
             let jr3 = child.ann.genome.iter().find(|n| n.allele == Allele::JumpRecurrent { source_id: 3 }).unwrap();
-            assert_eq!((jr3.gin, jr3.w, jr3.sigma), (13, 0.2, 0.22));
+            assert_eq!((jr3.gin, jr3.w), (13, 0.2));
             for node in child.ann.genome.iter().filter(|n| in_b.contains(&n.gin)) {
-                assert_eq!((node.w, node.sigma), (0.2, 0.22), "gin {}", node.gin);
+                assert_eq!(node.w, 0.2, "gin {}", node.gin);
             }
             assert!(child.ann.is_valid());
         }
@@ -1263,10 +1372,10 @@ mod tests {
         loop {
             s.exploit_with(CAP, rng);
             assert!(!s.is_tuned(), "tuned before reaching a step boundary");
-            if let Phase::Tuning { tuner, .. } = &s.phase {
-                if s.awaiting == Some(Awaiting::Candidate(tuner.lambda - 1)) {
-                    break;
-                }
+            if let Phase::Tuning { tuner, .. } = &s.phase
+                && s.awaiting == Some(Awaiting::Candidate(tuner.lambda - 1))
+            {
+                break;
             }
             s.fitness = score(s);
         }
@@ -1516,7 +1625,7 @@ mod tests {
         assert_eq!((weights(&s), s.fitness), (best.0.clone(), best.1), "with best's weights");
         assert_eq!(s.best, Some(best));
 
-        for (seed, f) in vec![
+        for (seed, f) in [
             (43, Box::new(|t: &mut Cmaes| {
                 t.stop = Some(TuningStop::TolFun);
                 t.updates = 100;
@@ -1588,11 +1697,13 @@ mod tests {
     #[test]
     fn saved_mid_probe_reloads_valid() {
         let (s, _) = probing(band_score, 49);
-        let path = std::env::temp_dir().join("fp_saved_mid_probe.postcard");
-        let path = path.to_str().expect("a UTF-8 temp path");
-        s.save_to_file(path);
-        let mut loaded = Specimen::load_from_file(path);
-        std::fs::remove_file(path).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "fp_saved_mid_probe_{}.flpg",
+            std::process::id()
+        ));
+        s.save_to_file(&path).unwrap();
+        let mut loaded = Specimen::load_from_file(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
         assert!(loaded.ann.is_valid());
         assert_eq!(loaded.ann.genome, s.ann.genome, "the probe's network");
         assert_eq!(loaded.phase, Phase::Fresh);
@@ -1614,10 +1725,11 @@ mod tests {
             while !s.is_tuned() {
                 s.exploit_with(CAP, &mut rng);
                 if let Some((w, f)) = &s.best {
-                    if let Some((len, previous)) = last {
-                        if w.len() < len && pre.is_none() {
-                            pre = Some(previous);
-                        }
+                    if let Some((len, previous)) = last
+                        && w.len() < len
+                        && pre.is_none()
+                    {
+                        pre = Some(previous);
                     }
                     last = Some((w.len(), *f));
                 }
@@ -1637,7 +1749,7 @@ mod tests {
     fn outputs(network: &Network<f32>) -> Vec<Vec<f32>> {
         let mut network = network.clone();
         network.update_input(&[0.3, -0.7]);
-        (0..5).map(|_| network.evaluate().expect("valid")).collect()
+        (0..5).map(|_| network.evaluate()).collect()
     }
 
     #[test]
@@ -1692,7 +1804,8 @@ mod tests {
         let mut with_fixture = Specimen::new(2, 1);
         with_fixture.ann = pruning_fixture();
         let constant = |_: &mut Specimen<f32>| -1.0;
-        let fixtures: Vec<(&str, Specimen<f32>, &dyn Fn(&mut Specimen<f32>) -> f32)> = vec![
+        type Fixture<'a> = (&'a str, Specimen<f32>, &'a dyn Fn(&mut Specimen<f32>) -> f32);
+        let fixtures: [Fixture<'_>; 3] = [
             ("pruning_fixture", with_fixture, &constant),
             ("hidden", hidden(), &basic_score),
             ("minimal", minimal(), &basic_score),
@@ -1714,11 +1827,11 @@ mod tests {
                     if s.awaiting == Some(Awaiting::PruneProbe) {
                         probes += 1;
                     }
-                    if let Some((w, _)) = &s.best {
-                        if w.len() < len {
-                            len = w.len();
-                            accepted += 1;
-                        }
+                    if let Some((w, _)) = &s.best
+                        && w.len() < len
+                    {
+                        len = w.len();
+                        accepted += 1;
                     }
                     if !s.is_tuned() {
                         s.fitness = score(&mut s);
@@ -1748,5 +1861,62 @@ mod tests {
         let child = Specimen::crossover(&a, &b);
 
         assert!(child.ann.genome.iter().filter(|n| n.is_neuron()).all(|n| n.value == 0.0));
+    }
+
+    #[test]
+    fn paper_example_crossover_is_valid() {
+        let mut spe1 = Specimen::new_from_example();
+        spe1.ann = Network::<f32>::_build_parent1_from_example();
+        spe1.fitness = 1.0;
+
+        let mut spe2 = Specimen::new_from_example();
+        spe2.ann = Network::<f32>::_build_parent2_from_example();
+        spe2.fitness = 0.0;
+
+        let child = Specimen::crossover(&spe1, &spe2);
+        assert!(child.ann.is_valid());
+        assert_eq!((child.input_size(), child.output_size()), (2, 1));
+    }
+
+    #[test]
+    fn set_alpha_resets_mid_tuning_and_pending_prune_state() {
+        // Trigger a pending pruning probe (whose PendingPrune.original holds the old alpha = 1.0).
+        let (mut s, mut rng) = probing(band_score, 60);
+        assert_eq!(s.awaiting, Some(Awaiting::PruneProbe));
+        s.update_input(&[1.0, -1.0]);
+        s.evaluate();
+        assert!(s.ann.genome.iter().any(|n| n.is_neuron() && n.value != 0.0));
+
+        // Changing alpha must drop the pending prune, tuner, best score, fitness, and recurrent
+        // state, and never revert alpha back to 1.0 on subsequent settle/exploit.
+        s.set_alpha(2.5);
+        assert_eq!(s.ann().alpha(), 2.5);
+        assert!(s.fitness.is_nan());
+        assert_eq!((&s.phase, &s.best, &s.awaiting), (&Phase::Fresh, &None, &None));
+        assert_clean(&s);
+
+        s.settle(CAP);
+        assert_eq!(s.ann().alpha(), 2.5);
+        s.exploit_with(CAP, &mut rng);
+        assert_eq!(s.ann().alpha(), 2.5);
+        assert_eq!(s.awaiting, Some(Awaiting::AsIs));
+    }
+
+    #[test]
+    fn render_paths_and_cli_escaping_handle_edge_cases() {
+        assert_eq!(
+            render_paths(Path::new("dir/out.svg")).unwrap(),
+            (PathBuf::from("dir/out.dot"), PathBuf::from("dir/out.svg"))
+        );
+        assert_eq!(
+            render_paths(Path::new("out")).unwrap(),
+            (PathBuf::from("out.dot"), PathBuf::from("out.svg"))
+        );
+        assert!(render_paths(Path::new("")).is_err());
+        assert!(render_paths(Path::new("/")).is_err());
+
+        assert_eq!(safe_cli_path(Path::new("-graph.dot")), PathBuf::from("./-graph.dot"));
+        assert_eq!(safe_cli_path(Path::new("graph.dot")), PathBuf::from("graph.dot"));
+        assert_eq!(safe_cli_path(Path::new("/tmp/-graph.dot")), PathBuf::from("/tmp/-graph.dot"));
     }
 }

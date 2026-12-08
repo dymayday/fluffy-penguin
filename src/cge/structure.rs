@@ -1,14 +1,14 @@
 //! The structure of a linear genome: parsing, validity, topology keys and structural operators.
 
-use crate::cge::network::Network;
-use crate::cge::node::{Allele, Allele::*, Node, Source, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
-use fnv::{FnvHashMap, FnvHashSet};
-use rand::seq::{IndexedRandom, SliceRandom};
 #[cfg(test)]
-use rand::RngExt;
+use crate::activation::DEFAULT_ALPHA;
+use crate::cge::network::Network;
+use crate::cge::node::{Allele, Allele::*, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE, Node, Source};
+use fnv::{FnvHashMap, FnvHashSet};
+use rand::Rng;
+use rand::seq::{IndexedRandom, SliceRandom};
 use std::collections::BTreeMap;
 use std::ops::Range;
-
 
 /// One Neuron of a parsed genome.
 pub(crate) struct ParsedNeuron {
@@ -20,10 +20,9 @@ pub(crate) struct ParsedNeuron {
     pub depth: u16,
     /// The parent Neuron's id; `None` for an output.
     pub parent: Option<usize>,
-    /// Direct inputs as (genome position, source), in genome order.
+    /// Direct inputs as `(genome position, source)`, in genome order.
     pub inputs: Vec<(usize, Source)>,
 }
-
 
 /// The structure of a network, ignoring gins, weights, values and gene order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -33,14 +32,12 @@ pub(crate) struct TopologyKey {
     pub inputs: BTreeMap<usize, Vec<Source>>,
 }
 
-
 impl TopologyKey {
     /// Same set of Neuron ids: one network derives from the other by changing connections only.
     pub(crate) fn is_similar(&self, other: &Self) -> bool {
         self.inputs.keys().eq(other.inputs.keys())
     }
 }
-
 
 impl Network<f32> {
     /// Parses the genome into its Neurons, in genome order. `None` if the sizes, the trees, the
@@ -81,9 +78,15 @@ impl Network<f32> {
                     None => roots += 1,
                     Some(p) => out[p].inputs.push((i, Source::Neuron(id))),
                 }
-                out.push(ParsedNeuron { id, index: i, end: 0, depth, parent: parent_id, inputs: Vec::new() });
+                out.push(ParsedNeuron {
+                    id,
+                    index: i,
+                    end: 0,
+                    depth,
+                    parent: parent_id,
+                    inputs: Vec::new(),
+                });
                 stack.push((out.len() - 1, arity));
-                // A Neuron closes once its inputs are parsed.
                 continue;
             }
 
@@ -91,12 +94,12 @@ impl Network<f32> {
             if node.iota != 1 {
                 return None;
             }
-            if let Input { label } = node.allele {
-                if label >= input_count {
-                    return None;
-                }
+            if let Input { label } = node.allele
+                && label >= input_count
+            {
+                return None;
             }
-            out[p].inputs.push((i, node.allele.source()?));
+            out[p].inputs.push((i, node.allele.source()));
 
             while let Some(&(p, 0)) = stack.last() {
                 out[p].end = i + 1;
@@ -111,13 +114,11 @@ impl Network<f32> {
         }
     }
 
-
     /// Returns whether the genome is a well-formed network. Checks the structure first (so a
     /// malformed genome is never evaluated), then evaluates a copy. Changes nothing, prints nothing.
     pub fn is_valid(&self) -> bool {
-        let parsed = match self.parse() {
-            Some(parsed) => parsed,
-            None => return false,
+        let Some(parsed) = self.parse() else {
+            return false;
         };
         let depth: FnvHashMap<usize, u16> = parsed.iter().map(|n| (n.id, n.depth)).collect();
         for neuron in &parsed {
@@ -128,7 +129,7 @@ impl Network<f32> {
                 }
                 let jumper_ok = match source {
                     // Depth strictly decreases along every forward edge, so there is no cycle.
-                    Source::Forward(s) => depth.get(&s).map_or(false, |&d| d > neuron.depth),
+                    Source::Forward(s) => depth.get(&s).is_some_and(|&d| d > neuron.depth),
                     Source::Recurrent(s) => depth.contains_key(&s),
                     _ => true,
                 };
@@ -140,14 +141,18 @@ impl Network<f32> {
 
         let mut copy = self.clone();
         copy.input_map = vec![1.0; self.input_map.len()];
-        copy.evaluate().map_or(false, |output| output.len() == self.output_size)
+        copy.try_evaluate()
+            .is_some_and(|output| output.len() == self.output_size)
     }
-
 
     /// The structure of this network. Panics if the genome does not parse.
     pub(crate) fn topology_key(&self) -> TopologyKey {
         let parsed = self.parse().expect("topology_key: the genome does not parse");
-        let roots = parsed.iter().filter(|n| n.parent.is_none()).map(|n| n.id).collect();
+        let roots = parsed
+            .iter()
+            .filter(|n| n.parent.is_none())
+            .map(|n| n.id)
+            .collect();
         let inputs = parsed
             .into_iter()
             .map(|n| {
@@ -159,47 +164,54 @@ impl Network<f32> {
         TopologyKey { roots, inputs }
     }
 
-
     /// Adds a new hidden Neuron, with weight 0, under a random Neuron P, connected to about half
     /// of the inputs. Returns the new `(gin, nn_id)`. `None` if the genome doesn't parse, if
-    /// `nn_id` is already used, or if no Neuron's depth + 1 fits in `u16`.
-    pub(crate) fn add_subnetwork(&mut self, gin: usize, nn_id: usize) -> Option<(usize, usize)> {
+    /// `nn_id` is already used or would overflow, if the GIN range overflows, or if no Neuron's
+    /// `depth + 1` fits in `u16`.
+    pub(crate) fn add_subnetwork_with<R: Rng>(
+        &mut self,
+        gin: usize,
+        nn_id: usize,
+        rng: &mut R,
+    ) -> Option<(usize, usize)> {
+        let next_nn_id = nn_id.checked_add(1)?;
         let parsed = self.parse()?;
         if parsed.iter().any(|n| n.id == nn_id) {
             return None;
         }
-        let parents: Vec<&ParsedNeuron> = parsed.iter().filter(|n| n.depth.checked_add(1).is_some()).collect();
-        let parent = parents.choose(&mut rand::rng())?;
-        let subgenome = Network::gen_random_subnetwork(nn_id, gin + 1, parent.depth, &self.input_map);
-        let new_gin = gin + subgenome.len();
+        let parents: Vec<&ParsedNeuron> = parsed
+            .iter()
+            .filter(|n| n.depth.checked_add(1).is_some())
+            .collect();
+        let parent = parents.choose(rng)?;
+        let (subgenome, new_gin) =
+            Network::gen_random_subnetwork_with(nn_id, gin, parent.depth, &self.input_map, rng)?;
         self.genome[parent.index].iota -= 1;
         self.genome.splice(parent.end..parent.end, subgenome);
-        self.update();
-        Some((new_gin, nn_id + 1))
+        Some((new_gin, next_nn_id))
     }
-
 
     /// Removes a random hidden Neuron's sub-genome, and every jumper sourced from a removed Neuron.
-    pub(crate) fn remove_subnetwork(&mut self) -> bool {
+    pub(crate) fn remove_subnetwork_with<R: Rng>(&mut self, rng: &mut R) -> bool {
         let mut ids: Vec<usize> = match self.parse() {
-            Some(parsed) => parsed.iter().filter(|n| n.parent.is_some()).map(|n| n.id).collect(),
+            Some(parsed) => parsed
+                .iter()
+                .filter(|n| n.parent.is_some())
+                .map(|n| n.id)
+                .collect(),
             None => return false,
         };
-        ids.shuffle(&mut rand::rng());
+        ids.shuffle(rng);
         self.remove_first_valid_subnetwork(&ids)
     }
-
 
     /// Tries to remove each hidden Neuron in `ids` in turn, each time from the original genome, and
     /// commits the first valid result.
     pub(crate) fn remove_first_valid_subnetwork(&mut self, ids: &[usize]) -> bool {
-        let parsed = match self.parse() {
-            Some(parsed) => parsed,
-            None => return false,
+        let Some(parsed) = self.parse() else {
+            return false;
         };
         let by_id: FnvHashMap<usize, &ParsedNeuron> = parsed.iter().map(|n| (n.id, n)).collect();
-        // Precompute each neuron's jumper inputs once: only a neuron with jumpers (or `parent`)
-        // can lose inputs when a sub-genome is removed.
         let jumper_targets: Vec<(&ParsedNeuron, Vec<(usize, usize)>)> = parsed
             .iter()
             .filter_map(|target| {
@@ -220,24 +232,20 @@ impl Network<f32> {
             .collect();
 
         'candidates: for h in ids {
-            let hidden = match by_id.get(h) {
-                Some(&hidden) => hidden,
-                None => continue,
+            let Some(&hidden) = by_id.get(h) else {
+                continue;
             };
-            let parent = match hidden.parent.and_then(|p| by_id.get(&p)) {
-                Some(&parent) => parent,
-                None => continue,
+            let Some(&parent) = hidden.parent.and_then(|p| by_id.get(&p)) else {
+                continue;
             };
-            // Removing the only input of a Neuron can never be valid.
             if parent.inputs.len() < 2 {
                 continue;
             }
 
             let is_removed_pos = |pos: usize| pos >= hidden.index && pos < hidden.end;
-            let is_removed_id = |id: usize| by_id.get(&id).map_or(false, |n| is_removed_pos(n.index));
+            let is_removed_id =
+                |id: usize| by_id.get(&id).is_some_and(|n| is_removed_pos(n.index));
 
-            // Skip provably invalid candidates before allocating anything: any surviving neuron
-            // that loses all of its inputs cannot produce a valid network.
             for (target, jumpers) in &jumper_targets {
                 if is_removed_pos(target.index) {
                     continue;
@@ -271,8 +279,7 @@ impl Network<f32> {
                 }
             }
 
-            // Only the kept genes are copied; the lookup table is rebuilt if the candidate is kept.
-            let mut candidate = Network {
+            let candidate = Network {
                 genome: self
                     .genome
                     .iter()
@@ -285,13 +292,10 @@ impl Network<f32> {
                     })
                     .collect(),
                 input_map: self.input_map.clone(),
-                neuron_map: self.neuron_map.clone(),
-                neuron_indices_map: FnvHashMap::default(),
                 output_size: self.output_size,
                 alpha: self.alpha,
             };
             if candidate.is_valid() {
-                candidate.update();
                 *self = candidate;
                 return true;
             }
@@ -299,10 +303,9 @@ impl Network<f32> {
         false
     }
 
-
     /// Adds an Input, forward or recurrent connection with weight 0 to a random Neuron T.
-    /// Returns the new gin.
-    pub(crate) fn add_connection(&mut self, gin: usize) -> Option<usize> {
+    /// Returns the new `gin`, or `None` if no connection can be added or `gin + 1` overflows.
+    pub(crate) fn add_connection_with<R: Rng>(&mut self, gin: usize, rng: &mut R) -> Option<usize> {
         #[derive(Clone, Copy)]
         enum Kind {
             Input,
@@ -310,11 +313,11 @@ impl Network<f32> {
             Recurrent,
         }
 
+        let new_gin = gin.checked_add(1)?;
         let parsed = self.parse()?;
         let input_count = self.input_map.len();
         let neuron_count = parsed.len();
         let depth_by_id: FnvHashMap<usize, u16> = parsed.iter().map(|n| (n.id, n.depth)).collect();
-        // `parse()` sets roots to depth 0 and each child to parent.depth + 1, so max_depth < neuron_count.
         let max_depth = parsed.iter().map(|n| n.depth as usize).max().unwrap_or(0);
         let mut deeper_than = vec![0_usize; max_depth + 1];
         for n in &parsed {
@@ -338,15 +341,13 @@ impl Network<f32> {
                     Source::Input(label) if label < input_count => {
                         seen_inputs.insert(label);
                     }
-                    Source::Neuron(id) | Source::Forward(id) if can_jump => {
-                        if depth_by_id.get(&id).map_or(false, |&d| d > target.depth) {
-                            blocked_jf.insert(id);
-                        }
+                    Source::Neuron(id) | Source::Forward(id)
+                        if can_jump && depth_by_id.get(&id).is_some_and(|&d| d > target.depth) =>
+                    {
+                        blocked_jf.insert(id);
                     }
-                    Source::Recurrent(id) if can_jump => {
-                        if depth_by_id.contains_key(&id) {
-                            seen_jr.insert(id);
-                        }
+                    Source::Recurrent(id) if can_jump && depth_by_id.contains_key(&id) => {
+                        seen_jr.insert(id);
                     }
                     _ => {}
                 }
@@ -370,9 +371,8 @@ impl Network<f32> {
             }
         }
 
-        let mut rng = rand::rng();
-        let &(target, kinds, len) = candidates.choose(&mut rng)?;
-        let kind = *kinds[..len].choose(&mut rng)?;
+        let &(target, kinds, len) = candidates.choose(rng)?;
+        let kind = *kinds[..len].choose(rng)?;
         let present: FnvHashSet<Source> = target.inputs.iter().map(|&(_, s)| s).collect();
         let sources: Vec<Allele> = match kind {
             Kind::Input => (0..input_count)
@@ -394,23 +394,23 @@ impl Network<f32> {
                 .map(|s| JumpRecurrent { source_id: s.id })
                 .collect(),
         };
-        let allele = sources.choose(&mut rng)?.clone();
+        let allele = *sources.choose(rng)?;
         let depth = match allele {
             Input { .. } => INPUT_NODE_DEPTH_VALUE,
             _ => target.depth + 1,
         };
         self.genome[target.index].iota -= 1;
-        self.genome.insert(target.index + 1, Node::new(allele, gin + 1, 0.0, IOTA_INPUT_VALUE, depth));
-        self.update();
-        Some(gin + 1)
+        self.genome.insert(
+            target.index + 1,
+            Node::new(allele, new_gin, 0.0, IOTA_INPUT_VALUE, depth),
+        );
+        Some(new_gin)
     }
 
-
     /// Removes a random non-Neuron direct input of a Neuron that has at least 2 inputs.
-    pub(crate) fn remove_connection(&mut self) -> bool {
-        let parsed = match self.parse() {
-            Some(parsed) => parsed,
-            None => return false,
+    pub(crate) fn remove_connection_with<R: Rng>(&mut self, rng: &mut R) -> bool {
+        let Some(parsed) = self.parse() else {
+            return false;
         };
         let candidates: Vec<(usize, Vec<usize>)> = parsed
             .iter()
@@ -427,28 +427,25 @@ impl Network<f32> {
             .filter(|(_, removable)| !removable.is_empty())
             .collect();
 
-        let mut rng = rand::rng();
-        let (index, removable) = match candidates.choose(&mut rng) {
-            Some(candidate) => candidate,
-            None => return false,
+        let Some((index, removable)) = candidates.choose(rng) else {
+            return false;
         };
-        let position = *removable.choose(&mut rng).expect("candidates have a removable input");
+        let position = *removable
+            .choose(rng)
+            .expect("candidates have a removable input");
         self.genome.remove(position);
         self.genome[*index].iota += 1;
-        self.update();
         true
     }
 
-
-    /// Which genes pruning may remove, one entry per gene (all `false` if the genome doesn't parse): a
-    /// direct input of a Neuron with at least 2 inputs that is either not a Neuron (Input, Bias or
+    /// Which genes pruning may remove, one entry per gene (all `false` if the genome doesn't parse):
+    /// a direct input of a Neuron with at least 2 inputs that is either not a Neuron (Input, Bias or
     /// jumper), or a hidden Neuron whose sub-genome no jumper outside it reads. Removing such a gene
     /// is the same as setting its weight to 0.
     pub(crate) fn prunable(&self) -> Vec<bool> {
         let mut mask = vec![false; self.genome.len()];
-        let parsed = match self.parse() {
-            Some(parsed) => parsed,
-            None => return mask,
+        let Some(parsed) = self.parse() else {
+            return mask;
         };
         let by_id: FnvHashMap<usize, &ParsedNeuron> = parsed.iter().map(|n| (n.id, n)).collect();
         let jumpers: Vec<(usize, usize)> = parsed
@@ -465,7 +462,9 @@ impl Network<f32> {
                     Source::Neuron(id) => {
                         let hidden = by_id[&id];
                         let inside = |p: usize| p >= hidden.index && p < hidden.end;
-                        !jumpers.iter().any(|&(p, s)| !inside(p) && by_id.get(&s).map_or(false, |n| inside(n.index)))
+                        !jumpers
+                            .iter()
+                            .any(|&(p, s)| !inside(p) && by_id.get(&s).is_some_and(|n| inside(n.index)))
                     }
                     _ => true,
                 };
@@ -474,7 +473,6 @@ impl Network<f32> {
         mask
     }
 
-
     /// This network without prunable gene `index` (and, for a hidden Neuron, its whole sub-genome),
     /// with the removed genome range. `None` if the gene isn't prunable.
     pub(crate) fn pruned(&self, index: usize) -> Option<(Network<f32>, Range<usize>)> {
@@ -482,12 +480,17 @@ impl Network<f32> {
             return None;
         }
         let parsed = self.parse()?;
-        let parent = parsed.iter().find(|t| t.inputs.iter().any(|&(p, _)| p == index))?.index;
-        let end = parsed.iter().find(|h| h.index == index).map_or(index + 1, |h| h.end);
+        let parent = parsed
+            .iter()
+            .find(|t| t.inputs.iter().any(|&(p, _)| p == index))?
+            .index;
+        let end = parsed
+            .iter()
+            .find(|h| h.index == index)
+            .map_or(index + 1, |h| h.end);
         let mut network = self.clone();
         network.genome[parent].iota += 1;
         network.genome.drain(index..end);
-        network.update();
         if network.is_valid() {
             Some((network, index..end))
         } else {
@@ -495,79 +498,115 @@ impl Network<f32> {
         }
     }
 
-
-    /// Adds a Bias with weight 0 to a random Neuron that has none. Returns the new gin.
-    pub(crate) fn add_bias(&mut self, gin: usize) -> Option<usize> {
+    /// Adds a Bias with weight 0 to a random Neuron that has none. Returns the new `gin`, or `None`
+    /// if every neuron already has a Bias or `gin + 1` overflows.
+    pub(crate) fn add_bias_with<R: Rng>(&mut self, gin: usize, rng: &mut R) -> Option<usize> {
+        let new_gin = gin.checked_add(1)?;
         let parsed = self.parse()?;
         let targets: Vec<usize> = parsed
             .iter()
             .filter(|t| !t.inputs.iter().any(|&(_, s)| s == Source::Bias))
             .map(|t| t.index)
             .collect();
-        let index = *targets.choose(&mut rand::rng())?;
+        let index = *targets.choose(rng)?;
         self.genome[index].iota -= 1;
-        self.genome.insert(index + 1, Node::new(Bias, gin + 1, 0.0, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE));
-        self.update();
-        Some(gin + 1)
+        self.genome.insert(
+            index + 1,
+            Node::new(Bias, new_gin, 0.0, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+        );
+        Some(new_gin)
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_subnetwork(&mut self, gin: usize, nn_id: usize) -> Option<(usize, usize)> {
+        self.add_subnetwork_with(gin, nn_id, &mut rand::rng())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_subnetwork(&mut self) -> bool {
+        self.remove_subnetwork_with(&mut rand::rng())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_connection(&mut self, gin: usize) -> Option<usize> {
+        self.add_connection_with(gin, &mut rand::rng())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_connection(&mut self) -> bool {
+        self.remove_connection_with(&mut rand::rng())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_bias(&mut self, gin: usize) -> Option<usize> {
+        self.add_bias_with(gin, &mut rand::rng())
+    }
 
     /// `Network::new` grown by 5 to 10 random add-sub-network or add-connection steps, with its
     /// `(gin, nn_id)`.
     #[cfg(test)]
     pub(crate) fn grown(input_count: usize, output_size: usize) -> (Self, usize, usize) {
+        use rand::RngExt;
         let mut rng = rand::rng();
-        let mut network = Network::new(input_count, output_size);
+        let mut network = Network::new_with_rng(input_count, output_size, &mut rng);
         let mut gin = network.genome.iter().map(|n| n.gin).max().unwrap();
         let mut nn_id = output_size;
         for _ in 0..rng.random_range(5..11) {
-            if rng.random_bool(0.5) {
-                if let Some(g) = network.add_connection(gin) {
-                    gin = g;
-                    continue;
-                }
+            if rng.random_bool(0.5)
+                && let Some(g) = network.add_connection_with(gin, &mut rng)
+            {
+                gin = g;
+                continue;
             }
-            let (g, n) = network.add_subnetwork(gin, nn_id).expect("add_subnetwork applies to a valid network");
+            let (g, n) = network
+                .add_subnetwork_with(gin, nn_id, &mut rng)
+                .expect("add_subnetwork applies to a valid network");
             gin = g;
             nn_id = n;
         }
         (network, gin, nn_id)
     }
 
-
     /// A network around `genome`, with every input at 0 and α = 1.
     #[cfg(test)]
-    pub(crate) fn from_genome(genome: Vec<Node<f32>>, input_count: usize, output_size: usize) -> Self {
-        let mut network = Network {
+    pub(crate) fn from_genome(
+        genome: Vec<Node<f32>>,
+        input_count: usize,
+        output_size: usize,
+    ) -> Self {
+        Network {
             genome,
             input_map: vec![0.0; input_count],
-            neuron_map: Vec::new(),
-            neuron_indices_map: FnvHashMap::default(),
             output_size,
-            alpha: 1.0,
-        };
-        network.update();
-        network
+            alpha: DEFAULT_ALPHA,
+        }
     }
 }
-
 
 #[cfg(test)]
 pub(crate) mod genes {
     //! Short gene constructors for test fixtures. Weights are 1.0.
     use crate::cge::network::Network;
-    use crate::cge::node::{Allele::*, Node, INPUT_NODE_DEPTH_VALUE};
+    use crate::cge::node::{Allele::*, INPUT_NODE_DEPTH_VALUE, Node};
 
     /// N0[I0, B, N1[I1, JR(2), JR(1)], N2[I0], N3[N4[I1]], JF(4)] with 2 inputs and 1 output: N1 is
-    /// prunable even though a jumper inside it reads it (JR(1)); N2 is read by the JR outside it; N3 is
-    /// blocked only because its descendant N4 is read by the JF outside it.
+    /// prunable even though a jumper inside it reads it (JR(1)); N2 is read by the JR outside it; N3
+    /// is blocked only because its descendant N4 is read by the JF outside it.
     pub fn pruning_fixture() -> Network<f32> {
         Network::from_genome(
             vec![
-                n(0, 1, 6, 0), i(0, 2), b(3),
-                n(1, 4, 3, 1), i(1, 5), jr(2, 6, 2), jr(1, 13, 2),
-                n(2, 7, 1, 1), i(0, 8),
-                n(3, 9, 1, 1), n(4, 10, 1, 2), i(1, 11),
+                n(0, 1, 6, 0),
+                i(0, 2),
+                b(3),
+                n(1, 4, 3, 1),
+                i(1, 5),
+                jr(2, 6, 2),
+                jr(1, 13, 2),
+                n(2, 7, 1, 1),
+                i(0, 8),
+                n(3, 9, 1, 1),
+                n(4, 10, 1, 2),
+                i(1, 11),
                 jf(4, 12, 1),
             ],
             2,
@@ -592,7 +631,6 @@ pub(crate) mod genes {
         Node::new(Bias, gin, 1.0, 1, INPUT_NODE_DEPTH_VALUE)
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -621,7 +659,7 @@ mod tests {
     /// could loop.
     fn assert_rejected_untouched(mut network: Network<f32>) {
         network.input_map = vec![0.7; network.input_map.len()];
-        for node in network.genome.iter_mut() {
+        for node in &mut network.genome {
             node.value = 0.3;
         }
         let before = network.clone();
@@ -631,19 +669,21 @@ mod tests {
 
     #[test]
     fn is_valid_rejects_without_hanging() {
-        // A cyclic JF: N0 reads its own output forward.
         assert_rejected_untouched(net(vec![n(0, 1, 1, 0), jf(0, 2, 1)], 1, 1));
 
-        // N0[N2[I0]], N1[JF(2)] is valid; a JF with iota 2 is not.
-        let genome = vec![n(0, 1, 1, 0), n(2, 2, 1, 1), i(0, 3), n(1, 4, 1, 0), jf(2, 5, 1)];
+        let genome = vec![
+            n(0, 1, 1, 0),
+            n(2, 2, 1, 1),
+            i(0, 3),
+            n(1, 4, 1, 0),
+            jf(2, 5, 1),
+        ];
         assert!(net(genome.clone(), 1, 2).is_valid());
         let mut bad_iota = net(genome, 1, 2);
         bad_iota.genome[4].iota = 2;
         assert_rejected_untouched(bad_iota);
 
-        // An input at the top level.
         assert_rejected_untouched(net(vec![n(0, 1, 1, 0), i(0, 2), i(0, 3)], 1, 1));
-        // An input label out of range.
         assert_rejected_untouched(net(vec![n(0, 1, 1, 0), i(1, 2)], 1, 1));
     }
 
@@ -664,8 +704,13 @@ mod tests {
         assert!(!net(vec![n(0, 1, 2, 0), i(0, 2), jr(7, 3, 1)], 1, 1).is_valid());
         let jf_not_deeper = vec![n(0, 1, 2, 0), i(0, 2), n(1, 3, 2, 1), i(0, 4), jf(0, 5, 2)];
         assert!(!net(jf_not_deeper, 1, 1).is_valid());
-        // Neuron(1), Forward(1) and Recurrent(1) are three different edges.
-        let three_keys = vec![n(0, 1, 3, 0), n(1, 2, 1, 1), i(0, 3), jf(1, 4, 1), jr(1, 5, 1)];
+        let three_keys = vec![
+            n(0, 1, 3, 0),
+            n(1, 2, 1, 1),
+            i(0, 3),
+            jf(1, 4, 1),
+            jr(1, 5, 1),
+        ];
         assert!(net(three_keys, 1, 1).is_valid());
     }
 
@@ -678,13 +723,12 @@ mod tests {
         AddBias,
     }
 
-    /// Applies `op`; returns the new counters if it applied.
     fn apply(network: &mut Network<f32>, op: Op, gin: usize, nn_id: usize) -> Option<(usize, usize)> {
         match op {
             Op::AddSubNetwork => network.add_subnetwork(gin, nn_id),
-            Op::RemoveSubNetwork => network.remove_subnetwork().then(|| (gin, nn_id)),
+            Op::RemoveSubNetwork => network.remove_subnetwork().then_some((gin, nn_id)),
             Op::AddConnection => network.add_connection(gin).map(|g| (g, nn_id)),
-            Op::RemoveConnection => network.remove_connection().then(|| (gin, nn_id)),
+            Op::RemoveConnection => network.remove_connection().then_some((gin, nn_id)),
             Op::AddBias => network.add_bias(gin).map(|g| (g, nn_id)),
         }
     }
@@ -693,25 +737,28 @@ mod tests {
     fn operators_at_random_stay_valid() {
         use Op::*;
         for &inputs in &[1_usize, 4] {
-            for &op in &[AddSubNetwork, RemoveSubNetwork, AddConnection, RemoveConnection, AddBias] {
+            for &op in &[
+                AddSubNetwork,
+                RemoveSubNetwork,
+                AddConnection,
+                RemoveConnection,
+                AddBias,
+            ] {
                 let mut applied = 0;
                 for _ in 0..500 {
                     let (mut network, gin, nn_id) = Network::grown(inputs, 2);
                     let before = network.clone();
-                    let counters = match apply(&mut network, op, gin, nn_id) {
-                        Some(counters) => counters,
-                        None => {
-                            assert_eq!(network, before, "{:?} changed a network it didn't apply to", op);
-                            continue;
-                        }
+                    let Some(counters) = apply(&mut network, op, gin, nn_id) else {
+                        assert_eq!(network, before, "{op:?} changed a network it didn't apply to");
+                        continue;
                     };
                     applied += 1;
-                    assert!(network.is_valid(), "{:?} built an invalid network", op);
+                    assert!(network.is_valid(), "{op:?} built an invalid network");
                     let (len, old_len) = (network.genome.len(), before.genome.len());
                     match op {
                         AddSubNetwork => {
                             let k = len - old_len - 1;
-                            assert!(k >= 1 && k <= inputs, "{} new inputs", k);
+                            assert!(k >= 1 && k <= inputs, "{k} new inputs");
                             assert_eq!(counters.1, nn_id + 1);
                         }
                         AddConnection | AddBias => assert_eq!(len, old_len + 1),
@@ -719,7 +766,7 @@ mod tests {
                         RemoveSubNetwork => {}
                     }
                 }
-                assert!(applied >= 1, "{:?} never applied with {} inputs", op, inputs);
+                assert!(applied >= 1, "{op:?} never applied with {inputs} inputs");
             }
         }
     }
@@ -741,13 +788,18 @@ mod tests {
         assert_eq!(network.genome.len(), 2);
         assert_eq!(network.genome[0].iota, 0);
         assert_eq!(network.genome[1].gin, 2);
-        assert_eq!(network.neuron_indices_map, net(network.genome.clone(), 1, 1).neuron_indices_map);
     }
 
     #[test]
     fn remove_subnetwork_retries_from_original() {
-        // Removing N1 also removes JR(1), which leaves N2 without inputs.
-        let genome = vec![n(0, 1, 3, 0), i(0, 2), n(2, 3, 1, 1), jr(1, 4, 2), n(1, 5, 1, 1), i(0, 6)];
+        let genome = vec![
+            n(0, 1, 3, 0),
+            i(0, 2),
+            n(2, 3, 1, 1),
+            jr(1, 4, 2),
+            n(1, 5, 1, 1),
+            i(0, 6),
+        ];
         let mut network = net(genome, 1, 1);
         let original = network.clone();
         assert!(!network.remove_first_valid_subnetwork(&[1]));
@@ -759,20 +811,26 @@ mod tests {
 
     #[test]
     fn remove_connection_removes_by_position() {
-        // N0's direct I0 shares gin 5 with N1's nested I0; only N0's may go.
         let genome = vec![n(0, 1, 2, 0), n(1, 2, 1, 1), i(0, 5), i(0, 5)];
         let mut network = net(genome, 1, 1);
         assert!(network.remove_connection());
         assert_eq!(network.genome.len(), 3);
         assert_eq!(network.genome[0].iota, 0);
-        assert_eq!(network.topology_key(), net(vec![n(0, 1, 1, 0), n(1, 2, 1, 1), i(0, 5)], 1, 1).topology_key());
+        assert_eq!(
+            network.topology_key(),
+            net(vec![n(0, 1, 1, 0), n(1, 2, 1, 1), i(0, 5)], 1, 1).topology_key()
+        );
     }
 
     #[test]
     fn add_subnetwork_with_one_input_connects_it() {
         let mut network = Network::new(1, 1);
         assert_eq!(network.add_subnetwork(2, 1), Some((4, 2)));
-        let n1 = network.genome.iter().find(|n| n.allele == crate::cge::Allele::Neuron { id: 1 }).unwrap();
+        let n1 = network
+            .genome
+            .iter()
+            .find(|n| n.allele == crate::cge::Allele::Neuron { id: 1 })
+            .unwrap();
         assert_eq!((n1.iota, n1.w), (0, 0.0));
         assert!(network.is_valid());
     }
@@ -786,12 +844,28 @@ mod tests {
     }
 
     #[test]
-    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
-    // the limit; optimized builds are too fast to tell the two apart.
+    fn add_operators_reject_counter_overflow_cleanly() {
+        // gin = usize::MAX - 1 with 1 input and spare nn_id: subnetwork needs 2 GINs (neuron +
+        // input), which overflows usize::MAX before assigning any GIN.
+        let mut network = Network::new(1, 1);
+        let before = network.clone();
+        assert_eq!(network.add_subnetwork(usize::MAX - 1, 1), None);
+        assert_eq!(network, before);
+
+        // nn_id = usize::MAX is also rejected so Neuron { id: usize::MAX } is never minted.
+        assert_eq!(network.add_subnetwork(10, usize::MAX), None);
+        assert_eq!(network, before);
+
+        // add_connection and add_bias reject gin = usize::MAX cleanly.
+        assert_eq!(network.add_connection(usize::MAX), None);
+        assert_eq!(network.add_bias(usize::MAX), None);
+        assert_eq!(network, before);
+    }
+
+    #[test]
     #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn crossover_and_add_connection_scale_with_wide_neurons() {
         use std::time::{Duration, Instant};
-        // One output with 40,000 direct inputs: a scan per input makes these take tens of seconds.
         let a = Network::new(40_000, 1);
         let mut b = a.clone();
         assert_eq!(b.add_bias(40_001), Some(40_002));
@@ -799,21 +873,17 @@ mod tests {
 
         let start = Instant::now();
         let child = Network::crossover(&a, &b, 1.0, 1.0);
-        // Every input is connected already: only JR(0) can be added.
         assert_eq!(full.add_connection(40_001), Some(40_002));
         let elapsed = start.elapsed();
 
         assert_eq!(child.genome.len(), 40_002);
-        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     }
 
     #[test]
-    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
-    // the limit; optimized builds are too fast to tell the two apart.
     #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn add_connection_scales_with_many_neurons() {
         use std::time::{Duration, Instant};
-        // 1 output with 4,000 hidden children, 4 inputs: an O(M^2) scan over neurons takes ~20 s.
         let hidden = 4_000_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + hidden * 2);
@@ -835,19 +905,15 @@ mod tests {
 
         assert_eq!(network.genome.len(), 1 + hidden * 2 + 10);
         assert!(network.is_valid());
-        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     }
 
     #[test]
-    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
-    // the limit; optimized builds are too fast to tell the two apart.
     #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn crossover_scales_with_many_neurons() {
         use crate::genetic_algorithm::Specimen;
         use std::time::{Duration, Instant};
 
-        // Two parents sharing 32,000 hidden neurons (64,001 genes): O(M*L) and O(M^2) paths take
-        // ~17 s on a single crossover, while the linear implementation takes a fraction of a second.
         let hidden = 32_000_usize;
         let mut gin = 1_usize;
         let mut genome = Vec::with_capacity(1 + hidden * 2);
@@ -871,19 +937,14 @@ mod tests {
         let elapsed = start.elapsed();
 
         assert_eq!(child.ann.genome.len(), 1 + hidden * 2 + 1);
-        assert!(elapsed < Duration::from_secs(2), "took {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(2), "took {elapsed:?}");
     }
 
     #[test]
-    // Wall-clock tests are sized for debug builds, where the old quadratic code is about 10x over
-    // the limit; optimized builds are too fast to tell the two apart.
     #[cfg_attr(not(debug_assertions), ignore = "sized for debug builds")]
     fn remove_subnetwork_skips_emptied_neurons_before_allocating() {
         use std::time::{Duration, Instant};
 
-        // N0 has 40,000 direct inputs plus 1,600 hidden pairs (H_k[I0], D_k[JR(H_k)]).
-        // Trying to remove any H_k empties D_k; skipping provably invalid candidates before
-        // allocating/cloning the genome keeps this instant instead of cloning 40,000+ genes 1,600 times.
         let inputs = 40_000_usize;
         let pairs = 1_600_usize;
         let mut gin = 1_usize;
@@ -914,13 +975,11 @@ mod tests {
         assert!(!network.remove_first_valid_subnetwork(&bad_ids));
         let elapsed = start.elapsed();
 
-        assert!(elapsed < Duration::from_secs(1), "took {:?}", elapsed);
+        assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     }
 
     #[test]
     fn add_connection_handles_child_and_forward_from_same_neuron() {
-        // N0 already has N1, JF(1), I0, and JR(0..=2); N1 and N2 have all their Inputs and JRs.
-        // The only remaining valid connection in the entire network is JF(2) on N0.
         let genome = vec![
             n(0, 1, 6, 0),
             i(0, 2),
@@ -943,8 +1002,12 @@ mod tests {
         assert!(network.is_valid());
         assert_eq!(network.add_connection(16), Some(17));
         assert!(network.is_valid());
-        assert!(network.genome.iter().any(|g| g.gin == 17 && g.allele == crate::cge::Allele::JumpForward { source_id: 2 }));
-        // Now every connection is saturated.
+        assert!(
+            network
+                .genome
+                .iter()
+                .any(|g| g.gin == 17 && g.allele == crate::cge::Allele::JumpForward { source_id: 2 })
+        );
         assert_eq!(network.add_connection(17), None);
     }
 
@@ -958,11 +1021,10 @@ mod tests {
         );
     }
 
-    /// Five successive outputs on fixed inputs, from the network's current state.
     fn outputs(network: &Network<f32>) -> Vec<Vec<f32>> {
         let mut network = network.clone();
         network.update_input(&[0.3, -0.7]);
-        (0..5).map(|_| network.evaluate().expect("valid")).collect()
+        (0..5).map(|_| network.evaluate()).collect()
     }
 
     #[test]
@@ -976,24 +1038,35 @@ mod tests {
             let mask = network.prunable();
             let parsed = network.parse().expect("valid");
             for (index, &prunable) in mask.iter().enumerate() {
-                let report = format!("index {} of {:?}", index, network.genome);
+                let report = format!("index {index} of {:?}", network.genome);
                 if !prunable {
-                    assert!(network.pruned(index).is_none(), "{}", report);
+                    assert!(network.pruned(index).is_none(), "{report}");
                     continue;
                 }
                 let (pruned, range) = network.pruned(index).expect(&report);
-                assert!(pruned.is_valid(), "{}", report);
+                assert!(pruned.is_valid(), "{report}");
                 let end = match parsed.iter().find(|p| p.index == index) {
                     Some(neuron) => neuron.end,
                     None => index + 1,
                 };
-                assert_eq!(range, index..end, "{}", report);
-                let genes = |genome: &[Node<f32>]| genome.iter().map(|g| (g.allele.clone(), g.gin, g.w)).collect::<Vec<_>>();
-                let kept: Vec<Node<f32>> = network.genome.iter().enumerate().filter(|(k, _)| !range.contains(k)).map(|(_, g)| g.clone()).collect();
-                assert_eq!(genes(&pruned.genome), genes(&kept), "{}", report);
+                assert_eq!(range, index..end, "{report}");
+                let genes = |genome: &[Node<f32>]| {
+                    genome
+                        .iter()
+                        .map(|g| (g.allele, g.gin, g.w))
+                        .collect::<Vec<_>>()
+                };
+                let kept: Vec<Node<f32>> = network
+                    .genome
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, _)| !range.contains(k))
+                    .map(|(_, g)| g.clone())
+                    .collect();
+                assert_eq!(genes(&pruned.genome), genes(&kept), "{report}");
                 let mut zeroed = network.clone();
                 zeroed.genome[index].w = 0.0;
-                assert_eq!(outputs(&pruned), outputs(&zeroed), "{}", report);
+                assert_eq!(outputs(&pruned), outputs(&zeroed), "{report}");
             }
         }
     }

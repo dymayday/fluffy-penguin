@@ -18,12 +18,15 @@ const PRUNE_FALLS: usize = 250;
 
 /// σ̄'s smoothing factor: within the paper's [0.01, 0.025], smoother when the dimension is large.
 fn gamma(n: usize) -> f64 {
-    (1.0 / n as f64).max(0.01).min(0.025)
+    (1.0 / n as f64).clamp(0.01, 0.025)
 }
 
-
 /// Why a specimen's weight tuning ended.
-#[derive(Clone, Copy, Debug, PartialEq)]
+///
+/// This enum is marked `#[non_exhaustive]` because new stopping criteria may be added in future
+/// minor releases.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TuningStop {
     /// The distribution or a candidate stopped being finite; the last valid state was kept.
     Numerical,
@@ -258,7 +261,7 @@ impl Cmaes {
             }
         }
 
-        let empty = self.values.iter().all(|v| v.map_or(true, |v| v == f64::INFINITY));
+        let empty = self.values.iter().all(|v| v.is_none_or(|v| v == f64::INFINITY));
         let mut condition = None;
         if empty {
             self.stop = Some(TuningStop::EmptyStep);
@@ -327,7 +330,7 @@ impl Cmaes {
 
     /// Hansen 2016 B.3's ConditionCov, TolFun, TolX and Stagnation, in that order.
     fn convergence_stop(&self, condition: Option<f64>, latest: &[f64]) -> Option<TuningStop> {
-        if condition.map_or(false, |c| c > 1e14) {
+        if condition.is_some_and(|c| c > 1e14) {
             return Some(TuningStop::ConditionCov);
         }
 
@@ -431,7 +434,7 @@ impl Cmaes {
         for i in (0..self.n).filter(|&i| prunable[i]) {
             for j in 0..self.n {
                 let s = -self.mean[i] / (b[(i, j)] * d[j]);
-                if s.is_finite() && best.map_or(true, |(smallest, _, _)| s.abs() < smallest) {
+                if s.is_finite() && best.is_none_or(|(smallest, _, _)| s.abs() < smallest) {
                     best = Some((s.abs(), i, j));
                 }
             }
@@ -502,9 +505,11 @@ impl Cmaes {
 }
 
 
+type EigenDecomposition = (DMatrix<f64>, DMatrix<f64>, DVector<f64>);
+
 /// `c` symmetrised (off-diagonal pairs averaged without overflow), its eigenvectors and its
 /// eigenvalues, or `Numerical` if any of them isn't finite or an eigenvalue isn't positive.
-fn decompose(c: &DMatrix<f64>, n: usize) -> Result<(DMatrix<f64>, DMatrix<f64>, DVector<f64>), TuningStop> {
+fn decompose(c: &DMatrix<f64>, n: usize) -> Result<EigenDecomposition, TuningStop> {
     let sym = symmetrised(c);
     if sym.iter().any(|v| !v.is_finite()) {
         return Err(TuningStop::Numerical);
@@ -631,6 +636,7 @@ mod tests {
     }
 
     /// The distribution state, to compare before and after a step.
+    #[allow(clippy::type_complexity)]
     fn state(es: &Cmaes) -> (DVector<f64>, f64, DVector<f64>, DVector<f64>, DMatrix<f64>, DMatrix<f64>, DVector<f64>, usize) {
         (es.mean.clone(), es.sigma, es.ps.clone(), es.pc.clone(), es.c.clone(), es.b.clone(), es.d.clone(), es.updates)
     }
@@ -1215,7 +1221,7 @@ mod tests {
         for i in (0..es.n).filter(|&i| prunable[i]) {
             for j in 0..es.n {
                 let s = -es.mean[i] / (b[(i, j)] * d[j]);
-                if s.is_finite() && best.map_or(true, |(a, _, _)| s.abs() < a) {
+                if s.is_finite() && best.is_none_or(|(a, _, _)| s.abs() < a) {
                     best = Some((s.abs(), i, j));
                 }
             }
@@ -1297,7 +1303,7 @@ mod tests {
         assert_eq!(cand.coordinate, 1);
 
         let inverse = es.c.clone().try_inverse().expect("SPD");
-        for removed in vec![1..2, 1..3] {
+        for removed in [1..2, 1..3] {
             let kept: Vec<usize> = (0..4).filter(|k| !removed.contains(k)).collect();
             let mut e = es.clone();
             e.remove(removed.clone(), &cand);

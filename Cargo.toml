@@ -2,7 +2,7 @@
 name = "fluffy-penguin"
 version = "0.3.0"
 authors = ["meidhy <dymayday@gmail.com>"]
-edition = "2018"
+edition = "2024"
 resolver = "3"
 rust-version = "1.89"
 description = "Evolutionary Acquisition of Neural Topologies (EANT2) with CMA-ES weight tuning and pruning"
@@ -23,8 +23,7 @@ exclude = [
 [dependencies]
 rand = "0.10"
 rand_distr = "0.6"
-serde = "1.0.229"
-serde_derive = "1.0.229"
+serde = { version = "1.0.229", features = ["derive"] }
 postcard = { version = "1.2", default-features = false, features = ["use-std"] }
 fnv = "1.0.7"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }

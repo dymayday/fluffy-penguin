@@ -1,74 +1,91 @@
-//! A flexible encoding method enables one to design an efficient evolutionary
-//! method that can evolve both the structures and weights of neural networks.
-//! The genome in EANT2 is designed by taking this fact into consideration.
-//!
-//! A genome in EANT2 is a linear genome consisting of genes (nodes) that can take different forms (alleles).
+//! CGE linear-genome artificial neural network evaluation, crossover, and DOT visualization.
 
-use crate::activation::TransferFunctionTrait;
+use crate::activation::{self, DEFAULT_ALPHA};
 use crate::cge::node::Allele::*;
-use crate::cge::node::{Node, Source, INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE};
-use crate::utils::create_parent_directory;
+use crate::cge::node::{INPUT_NODE_DEPTH_VALUE, IOTA_INPUT_VALUE, Node, Source};
+use crate::error::{GenResult, render_error};
 use fnv::{FnvHashMap, FnvHashSet};
-use rand::RngExt;
+use rand::{Rng, RngExt};
 use std::fs::File;
-use std::io::BufWriter;
-use std::io::Write;
+use std::io::{BufWriter, Write};
+use std::path::Path;
 
-/// The representation of an Artificial Neural Network (ANN) using the Common Genetic Encoding
-/// (CGE) (http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.70.8729).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+type SubnetworkInputs<'a> = FnvHashMap<usize, Vec<&'a Node<f32>>>;
+type ParsedSubnetworks<'a> = (Vec<usize>, Vec<usize>, SubnetworkInputs<'a>);
+
+/// An Artificial Neural Network (ANN) encoded using the Common Genetic Encoding (CGE).
+///
+/// See Kassahun et al., *A Common Genetic Encoding for Both Direct and Indirect Encodings of
+/// Networks* (<http://citeseerx.ist.psu.edu/viewdoc/summary?doi=10.1.1.70.8729>).
+///
+/// # Examples
+///
+/// ```
+/// use fluffy_penguin::cge::Network;
+///
+/// let mut net = Network::new(2, 1);
+/// net.update_input(&[0.5, -0.25]);
+/// let out = net.evaluate();
+/// assert_eq!(out.len(), 1);
+/// assert!(out[0].is_finite());
+/// ```
+#[derive(Clone, Debug, PartialEq)]
 pub struct Network<T> {
-    // The linear genome is represented by a vector of Node.
-    pub genome: Vec<Node<T>>,
-    // This let us map the values of all Input Node. Used during the evaluation phase.
-    // Those values are processed by the ReLu transfert function during evaluation time.
-    pub input_map: Vec<T>,
-    // Neuron value processed by a `Transfer Function`.
-    pub neuron_map: Vec<T>,
-    // Neuron index lookup table: <genome[i].id, index in self.genome>
-    pub neuron_indices_map: FnvHashMap<usize, usize>,
-    // The number of Output in this Network. It's a constant value as well.
-    pub output_size: usize,
-    // The hyperparameter `α` (alpha): neuron outputs (ISRU) saturate at ±1/√α, and inputs (ISRLU)
-    // saturate at -1/√α for negative values.
-    pub alpha: T,
+    /// The linear genome represented by a vector of [`Node`].
+    pub(crate) genome: Vec<Node<T>>,
+    /// Current sensory input vector fed to [`Input`](crate::cge::Allele::Input) genes.
+    pub(crate) input_map: Vec<T>,
+    /// Number of output neurons in the network.
+    pub(crate) output_size: usize,
+    /// Activation hyperparameter `α`: neuron outputs ([`activation::isru`]) saturate at `±1/√α`,
+    /// and inputs ([`activation::isrlu`]) saturate at `-1/√α` for negative values.
+    pub(crate) alpha: T,
 }
 
+impl<T> Network<T> {
+    /// Returns the linear genome slice in evaluation order.
+    pub fn genome(&self) -> &[Node<T>] {
+        &self.genome
+    }
+
+    /// Returns the number of inputs expected by this network.
+    pub fn input_size(&self) -> usize {
+        self.input_map.len()
+    }
+
+    /// Returns the number of outputs produced by this network.
+    pub fn output_size(&self) -> usize {
+        self.output_size
+    }
+}
 
 impl Network<f32> {
-    /// Generating the initial linear genome use the grow method by default.
+    /// Creates a minimal network with `output_size` output neurons, each connected to all
+    /// `input_size` inputs with random weights in `[-1.0, 1.0]`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input_size == 0` or `output_size == 0`.
     pub fn new(input_size: usize, output_size: usize) -> Self {
-        Network::new_simple(input_size, output_size)
+        Network::new_with_rng(input_size, output_size, &mut rand::rng())
     }
 
+    /// Creates a minimal network drawing all initial weights from `rng`.
+    pub(crate) fn new_with_rng<R: Rng>(input_size: usize, output_size: usize, rng: &mut R) -> Self {
+        assert!(input_size >= 1, "input size should be >= 1.");
+        assert!(output_size >= 1, "output size should be >= 1.");
 
-    /// Set the hyperparameter `α` (alpha): neuron outputs (ISRU) saturate at ±1/√α, and inputs
-    /// (ISRLU) saturate at -1/√α for negative values.
-    /// See [TransferFunctionTrait] for more information on the subject.
-    pub fn set_alpha(&mut self, alpha: f32) {
-        self.alpha = alpha;
-    }
-
-
-    /// Starting from simple initial structures is the way it is done by nature and most of the
-    /// other evolutionary methods.
-    pub fn new_simple(input_size: usize, output_size: usize) -> Self {
         let input_map: Vec<f32> = vec![0.0_f32; input_size];
-        let mut genome: Vec<Node<f32>> = Vec::new();
-
-        // Global Innovation Number is used to keep track of the Nodes to enable crossover
-        // later during evolution.
+        let mut genome: Vec<Node<f32>> = Vec::with_capacity(output_size * (1 + input_size));
         let mut gin: usize = 1;
-
         let iota_for_each_neuron: i32 = 1 - input_size as i32;
-        for output in 0..output_size {
-            let mut input_node_vector: Vec<Node<f32>> =
-                Network::gen_input_node_vector(gin, &input_map);
 
-            let neuron: Node<f32> = Node::new(
+        for output in 0..output_size {
+            let mut input_node_vector = Network::gen_input_node_vector_with(gin, &input_map, rng);
+            let neuron = Node::new(
                 Neuron { id: output },
                 gin,
-                Node::random_weight(),
+                Node::random_weight_with(rng),
                 iota_for_each_neuron,
                 0,
             );
@@ -79,204 +96,162 @@ impl Network<f32> {
             gin += input_size;
         }
 
-        let neuron_map: Vec<f32> = vec![0.0_f32; output_size];
-        let neuron_indices_map: FnvHashMap<usize, usize> = Network::compute_neuron_indices(&genome);
-
         Network {
             genome,
             input_map,
-            neuron_map,
-            neuron_indices_map,
             output_size,
-            alpha: f32::ALPHA,
+            alpha: DEFAULT_ALPHA,
         }
     }
 
-
-    /// Builds and returns a Network from a list of input value using the `grow` method.
-    /// For a given maximum depth, the grow method produces linear genomes encoding neural networks
-    /// of irregular shape because a node is assigned to a randomly generated neuron node having a
-    /// random number of inputs or to a randomly selected input node.
+    /// Returns the activation hyperparameter `α`.
     ///
-    /// The grow method, adds more stochastic variation such that the depth of
-    /// some (or all) branches may be smaller. Initial structures can also be chosen to be minimal,
-    /// which is done in our experiments. This means that an initial network has no hidden layers
-    /// or jumper connections, only 1 neuron per output with each of these connected to all inputs.
-    /// Starting from simple initial structures is the way it is done by nature and most of the
-    /// other evolutionary methods
+    /// See [`activation::isru`] and [`activation::isrlu`].
+    pub fn alpha(&self) -> f32 {
+        self.alpha
+    }
+
+    /// Sets the activation hyperparameter `α`: neuron outputs ([`activation::isru`]) saturate at
+    /// `±1/√α`, and inputs ([`activation::isrlu`]) saturate at `-1/√α` for negative values.
+    /// `0.0` acts as the identity function.
     ///
-    /// There is two important thing to notice here:
-    /// * The order of the inputs is particularly important.
-    /// * The weights of each input are randomly attributed.
-    pub fn new_grow(input_vec: &[f32], output_size: usize) -> Self {
-        let genome: Vec<Node<f32>> = Vec::new();
-        let input_map: Vec<f32> = input_vec.to_vec();
-        let neuron_map: Vec<f32> = Vec::with_capacity(output_size * 2);
-        let neuron_indices_map: FnvHashMap<usize, usize> = Network::compute_neuron_indices(&genome);
-
-        Network {
-            genome,
-            input_map,
-            neuron_map,
-            neuron_indices_map,
-            output_size,
-            alpha: f32::ALPHA,
-        }
-    }
-
-    /// Builds and returns a Network from a list of input value using the `full` method.
-    /// This method adds to the linear genome randomly generated neurons connected to all inputs
-    /// until a node is at the maximum depth and then adds only random input nodes. This results in
-    /// neural networks with symmetric structures where every branch of a tree-based program
-    /// equivalent of the linear genome goes to the full maximum depth. In this method, except
-    /// neurons at the maximum depth, all neurons are connected to a fixed number of neuron nodes.
+    /// # Panics
     ///
-    /// There is two important thing to notice here:
-    /// * The order of the inputs is particularly important.
-    /// * The weights of each input are randomly attributed.
-    pub fn new_full(input_vec: &[f32], output_size: usize) -> Self {
-        let genome: Vec<Node<f32>> = Vec::new();
-        let input_map: Vec<f32> = input_vec.iter().map(|i| i.relu()).collect();
-        let neuron_map: Vec<f32> = vec![];
-        let neuron_indices_map: FnvHashMap<usize, usize> = Network::compute_neuron_indices(&genome);
+    /// Panics if `alpha` is negative, NaN, or infinite.
+    pub fn set_alpha(&mut self, alpha: f32) {
+        assert!(
+            alpha.is_finite() && alpha >= 0.0,
+            "alpha must be finite and non-negative, got {alpha}"
+        );
+        self.alpha = alpha;
+    }
 
-        Network {
-            genome,
-            input_map,
-            neuron_map,
-            neuron_indices_map,
-            output_size,
-            alpha: f32::ALPHA,
+    /// Clears recurrent state by resetting every neuron's stored previous output back to `0.0`.
+    pub fn reset_state(&mut self) {
+        for node in self.genome.iter_mut().filter(|n| n.is_neuron()) {
+            node.value = 0.0;
         }
     }
 
-
-    /// Builds and returns the genome from the research papers we use to implement EANT2.
-    pub fn build_from_example() -> Self {
-        Network::_build_parent1_from_example()
+    /// Updates the sensory input vector fed to the next [`evaluate`](Self::evaluate) call.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `input.len() != self.input_size()`.
+    pub fn update_input(&mut self, input: &[f32]) {
+        assert_eq!(
+            self.input_map.len(),
+            input.len(),
+            "input length {} does not match network input_size {}",
+            input.len(),
+            self.input_map.len()
+        );
+        self.input_map.copy_from_slice(input);
     }
 
+    /// Evaluates the network on the current inputs and recurrent state, returning one value per
+    /// output neuron in output order.
+    pub fn evaluate(&mut self) -> Vec<f32> {
+        self.try_evaluate()
+            .expect("valid network genome must evaluate cleanly")
+    }
 
-    /// Builds and returns the parent 1's genome from the research papers we use to implement EANT2.
-    pub fn _build_parent1_from_example() -> Self {
-        let input_map = vec![1_f32, 1_f32];
-        let neuron_map: Vec<f32> = vec![0.0; 4];
-        let genome: Vec<Node<f32>> = vec![
-            Node::new(Neuron { id: 0 }, 1, 0.6, -1, 0),
-            Node::new(Neuron { id: 1 }, 2, 0.8, -1, 1),
-            Node::new(Neuron { id: 3 }, 7, 0.9, -1, 2),
-            Node::new(
-                Input { label: 0 },
-                8,
-                0.1,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(
-                Input { label: 1 },
-                9,
-                0.4,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(
-                Input { label: 1 },
-                3,
-                0.5,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(Neuron { id: 2 }, 4, 0.2, -3, 1),
-            Node::new(JumpForward { source_id: 3 }, 13, 0.3, IOTA_INPUT_VALUE, 2),
-            Node::new(
-                Input { label: 0 },
-                5,
-                0.7,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(
-                Input { label: 1 },
-                6,
-                0.8,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(JumpRecurrent { source_id: 0 }, 12, 0.2, IOTA_INPUT_VALUE, 2),
-        ];
-        let neuron_indices_map: FnvHashMap<usize, usize> = Network::compute_neuron_indices(&genome);
-
-        Network {
-            genome,
-            input_map,
-            neuron_map,
-            neuron_indices_map,
-            output_size: 1,
-            alpha: f32::ALPHA,
+    /// Internal fallible stack-machine evaluation used by [`evaluate`](Self::evaluate) and
+    /// [`is_valid`](Self::is_valid).
+    pub(crate) fn try_evaluate(&mut self) -> Option<Vec<f32>> {
+        // Evaluates the linear genome from right to left like a stack machine. When a JumpForward
+        // gene references a source neuron not yet computed in this pass, that source's sub-genome
+        // is pushed to the work stack first and the JumpForward is retried immediately after.
+        let mut neuron_input_stack: Vec<f32> = Vec::new();
+        let mut neuron_id_to_value: FnvHashMap<usize, f32> = FnvHashMap::default();
+        let mut neuron_id_to_idx: FnvHashMap<usize, usize> = FnvHashMap::default();
+        for (i, node) in self.genome.iter().enumerate() {
+            if let Neuron { id } = node.allele {
+                neuron_id_to_idx.insert(id, i);
+            }
         }
-    }
 
+        let mut nodes_indices_to_process: Vec<usize> = (0..self.genome.len()).collect();
+        let mut forward_in_process: Vec<usize> = Vec::new();
 
-    /// Builds and returns the parent 2's genome from the research papers we use to implement EANT2.
-    pub fn _build_parent2_from_example() -> Self {
-        let input_map = vec![1_f32, 1_f32];
-        let neuron_map: Vec<f32> = vec![0.0; 3];
-        let genome: Vec<Node<f32>> = vec![
-            Node::new(Neuron { id: 0 }, 1, 0.8, -1, 0),
-            Node::new(Neuron { id: 1 }, 2, 1.0, -2, 1),
-            Node::new(JumpRecurrent { source_id: 1 }, 10, 0.3, IOTA_INPUT_VALUE, 1),
-            Node::new(
-                Input { label: 0 },
-                11,
-                0.1,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(
-                Input { label: 1 },
-                3,
-                0.7,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(Neuron { id: 2 }, 4, 0.9, -1, 1),
-            Node::new(
-                Input { label: 0 },
-                5,
-                0.5,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-            Node::new(
-                Input { label: 1 },
-                6,
-                2.8,
-                IOTA_INPUT_VALUE,
-                INPUT_NODE_DEPTH_VALUE,
-            ),
-        ];
-        let neuron_indices_map: FnvHashMap<usize, usize> = Network::compute_neuron_indices(&genome);
-
-        Network {
-            genome,
-            input_map,
-            neuron_map,
-            neuron_indices_map,
-            output_size: 1,
-            alpha: f32::ALPHA,
+        'node_eval: while let Some(node_idx) = nodes_indices_to_process.pop() {
+            let node = &self.genome[node_idx];
+            match node.allele {
+                Input { label } => {
+                    let raw = *self.input_map.get(label)?;
+                    let input_value = activation::isrlu(raw, self.alpha) * node.w;
+                    neuron_input_stack.push(input_value);
+                }
+                JumpRecurrent { source_id } => {
+                    // A recurrent connection carries the source neuron's previous output o(t-1)
+                    // (CGE paper, Eq. 5), even if the source was already evaluated in this pass.
+                    // `.value` is only updated after the whole pass, so it still holds o(t-1).
+                    let source_node_idx = *neuron_id_to_idx.get(&source_id)?;
+                    let value = node.w * self.genome[source_node_idx].value;
+                    neuron_input_stack.push(value);
+                }
+                JumpForward { source_id } => match neuron_id_to_value.get(&source_id) {
+                    None => {
+                        nodes_indices_to_process.push(node_idx);
+                        let mut sub_network_indices: Vec<usize> = Vec::new();
+                        let mut iota: i32 = 0;
+                        let mut idx = *neuron_id_to_idx.get(&source_id)?;
+                        while iota != 1 && idx < self.genome.len() {
+                            iota += self.genome[idx].iota;
+                            sub_network_indices.push(idx);
+                            idx += 1;
+                        }
+                        nodes_indices_to_process.extend(sub_network_indices.iter());
+                        forward_in_process.push(source_id);
+                        continue 'node_eval;
+                    }
+                    Some(&neuron_value) => {
+                        if forward_in_process.last() == Some(&source_id) {
+                            let _ = neuron_input_stack.pop()?;
+                            let _ = forward_in_process.pop()?;
+                        }
+                        // `neuron_value` is already activated by the Neuron arm.
+                        let value = node.w * neuron_value;
+                        neuron_input_stack.push(value);
+                    }
+                },
+                Neuron { id } => {
+                    let mut neuron_value: f32 = 0.0;
+                    let input_len = 1 - node.iota;
+                    for _ in 0..input_len {
+                        neuron_value += neuron_input_stack.pop()?;
+                    }
+                    // Bounded (ISRU, not ISRLU): an unbounded activation lets weighted paths
+                    // compound until f32 overflows.
+                    neuron_value = activation::isru(neuron_value, self.alpha);
+                    neuron_id_to_value.insert(id, neuron_value);
+                    neuron_input_stack.push(neuron_value * node.w);
+                }
+                Bias => neuron_input_stack.push(node.w),
+            }
         }
+
+        for node in &mut self.genome {
+            if let Neuron { id } = node.allele {
+                node.value = *neuron_id_to_value.get(&id)?;
+            }
+        }
+        Some(neuron_input_stack)
     }
 
-
-    /// Returns a sub-network composed of one Neuron Node followed by randomly selected
-    /// input Node from a vector of input.
-    pub fn gen_random_subnetwork(
+    /// Returns a sub-network composed of one hidden Neuron (weight `0.0`) followed by a random
+    /// subset (~50%, at least 1) of Input nodes, together with the new `gin` counter.
+    ///
+    /// Returns `None` if `depth + 1` overflows `u16` or if the required GIN range
+    /// `gin + 1..=gin + 1 + labels.len()` would overflow `usize`.
+    pub(crate) fn gen_random_subnetwork_with<R: Rng>(
         neuron_id: usize,
-        new_neuron_gin: usize,
+        gin: usize,
         depth: u16,
         input_map: &[f32],
-    ) -> Vec<Node<f32>> {
-        let mut rng = rand::rng();
+        rng: &mut R,
+    ) -> Option<(Vec<Node<f32>>, usize)> {
+        let child_depth = depth.checked_add(1)?;
 
         // New hidden neurons connect to about 50% of the inputs, chosen at random, which makes
         // the search for new structures "more stochastic" (EANT2 2009).
@@ -285,6 +260,10 @@ impl Network<f32> {
             labels.push(rng.random_range(0..input_map.len()));
         }
 
+        // Verify the entire GIN range fits before assigning any GINs.
+        let new_gin = gin.checked_add(1 + labels.len())?;
+        let new_neuron_gin = gin + 1;
+
         let mut subgenome: Vec<Node<f32>> = Vec::with_capacity(1 + labels.len());
         // The weight of a new neuron is zero, so as not to disturb the network.
         subgenome.push(Node::new(
@@ -292,279 +271,44 @@ impl Network<f32> {
             new_neuron_gin,
             0.0,
             1 - labels.len() as i32,
-            depth + 1,
+            child_depth,
         ));
         for (k, &label) in labels.iter().enumerate() {
             let mut input = Node::new(
                 Input { label },
                 new_neuron_gin + 1 + k,
-                Node::random_weight(),
+                Node::random_weight_with(rng),
                 IOTA_INPUT_VALUE,
                 INPUT_NODE_DEPTH_VALUE,
             );
             input.value = input_map[label];
             subgenome.push(input);
         }
-        subgenome
+        Some((subgenome, new_gin))
     }
 
-
-    /// Returns a vector of Input Node generated from a vector of value.
-    fn gen_input_node_vector(neuron_gin: usize, input_vec: &[f32]) -> Vec<Node<f32>> {
+    /// Returns a vector of Input nodes with weights drawn from `rng`.
+    fn gen_input_node_vector_with<R: Rng>(
+        neuron_gin: usize,
+        input_vec: &[f32],
+        rng: &mut R,
+    ) -> Vec<Node<f32>> {
         let mut input_node_vector: Vec<Node<f32>> = Vec::with_capacity(input_vec.len());
-
         let mut gin: usize = neuron_gin;
-        for (i, v) in input_vec.iter().enumerate() {
+        for (i, &v) in input_vec.iter().enumerate() {
             gin += 1;
-            let mut input_node: Node<f32> = Node::new(
+            let mut input_node = Node::new(
                 Input { label: i },
                 gin,
-                Node::random_weight(),
+                Node::random_weight_with(rng),
                 IOTA_INPUT_VALUE,
                 INPUT_NODE_DEPTH_VALUE,
             );
-            input_node.value = *v;
-
+            input_node.value = v;
             input_node_vector.push(input_node);
         }
         input_node_vector
     }
-
-
-    /// Returns the maximum depth of an artificial neural network.
-    pub fn get_max_depth(genome: &[Node<f32>]) -> u16 {
-        genome
-            .iter()
-            .map(|x| x.depth)
-            .filter(|x| *x < INPUT_NODE_DEPTH_VALUE)
-            .max()
-            .unwrap_or(0_u16)
-    }
-
-
-    /// Compute the indexes of the Neuron in the linear genome so we can find them easily during
-    /// the evaluation process. This function is meant to be call only once at init time.
-    fn compute_neuron_indices(genome: &[Node<f32>]) -> FnvHashMap<usize, usize> {
-        let mut neuron_indices_btmap: FnvHashMap<usize, usize> = FnvHashMap::default();
-        for i in 0..genome.len() {
-            if let Neuron { id } = genome[i].allele {
-                neuron_indices_btmap.insert(id, i);
-            }
-        }
-        neuron_indices_btmap
-    }
-
-
-    /// Compute the indices of each Neuron gin into a FnvHashMap lookup table.
-    pub fn compute_neurons_gin_indices_map(genome: &[Node<f32>]) -> FnvHashMap<usize, usize> {
-        let mut neurons_gin_indices_btmap: FnvHashMap<usize, usize> = FnvHashMap::default();
-
-        for i in 0..genome.len() {
-            if let Neuron { .. } = genome[i].allele {
-                neurons_gin_indices_btmap.insert(genome[i].gin, i);
-            }
-        }
-        neurons_gin_indices_btmap
-    }
-
-
-    /// Update a Network.
-    pub fn update(&mut self) {
-        self.update_network_attributes();
-    }
-
-
-    /// Update the attributes of the network.
-    pub fn update_network_attributes(&mut self) {
-        self.neuron_indices_map = Network::compute_neuron_indices(&self.genome);
-    }
-
-
-    /// Clears the recurrent state: every Neuron's previous output goes back to 0.
-    pub(crate) fn reset_state(&mut self) {
-        for node in self.genome.iter_mut().filter(|n| n.is_neuron()) {
-            node.value = 0.0;
-        }
-    }
-
-
-    /// Update the input vector.
-    pub fn update_input(&mut self, input: &[f32]) {
-        assert_eq!(self.input_map.len(), input.len());
-        self.input_map = input.to_vec();
-    }
-
-    /// Evaluate a genome, using the values from `self.inputs`, and the current values of each
-    /// `Allele::Neuron` of  `self.genome`.
-    ///
-    /// # Return
-    ///
-    /// The values associated to each outputs, in a Vec, in the same order as the outputs.
-    ///
-    pub fn evaluate(&mut self) -> Option<Vec<f32>> {
-        // This function evaluates the genome like a stack machine, for right to left.
-        //
-        // The evaluation of each `Node`s mostly follows the order of `self.genome` (in reverse),
-        // unless it meets `JumpForward` allele, in this case the algorithm will
-        // evalute the sub-genome needed to get the output of the source neuron of the `JumpForward` node,
-        // and then will continue its execution.
-
-        // this stack represents the data-flow of the algorithm
-        let mut neuron_input_stack: Vec<f32> = Vec::new();
-        // map any neuron ID to its computed value.
-        // this map serves 2 purposes:
-        // * it tracks the IDs of each neuron processed in this evaluation
-        // * it allows a quick lookup for it
-        let mut neuron_id_to_value: FnvHashMap<usize, f32> = FnvHashMap::default();
-        // build a lookup table: Neuron ID to neuron index in self.genome
-        let mut neuron_id_to_idx: FnvHashMap<usize, usize> = FnvHashMap::default();
-        for (i, node) in self.genome.iter().enumerate() {
-            if let Neuron { id } = node.allele {
-                neuron_id_to_idx.insert(id, i);
-            }
-        }
-        // this stack keeps the node indices to compute,
-        // it's updated during the evaluation of each node,
-        // especially when evaluation a `JumpForward` allele
-        let mut nodes_indices_to_process: Vec<usize> = (0..self.genome.len()).collect();
-        // store the neuron ids we want to evaluate for JumpForwards
-        // this helps us track if we were evaluating a subnetwork for a JF or not.
-        let mut forward_in_process: Vec<usize> = Vec::new();
-
-        'node_eval: while let Some(node_idx) = nodes_indices_to_process.pop() {
-            let node = &self.genome[node_idx];
-            match &node.allele {
-                Input { label } => {
-                    let input_value = self.input_map[*label].isrlu(self.alpha) * node.w;
-                    neuron_input_stack.push(input_value);
-                }
-                JumpRecurrent { source_id } => {
-                    // A recurrent connection carries the source neuron's previous output o(t-1)
-                    // (CGE paper, Eq. 5), even if the source was already evaluated in this pass.
-                    // `.value` is only updated after the whole pass, so it still holds o(t-1).
-                    let source_node_idx = *neuron_id_to_idx.get(source_id)?;
-                    let value = node.w * self.genome[source_node_idx].value;
-                    neuron_input_stack.push(value);
-                }
-                JumpForward { source_id } => {
-                    // fetch the ouput of the neuron source,
-                    // if it's has already been evaluated, use it,
-                    // otherwise first evaluate it by:
-                    //  - moving the stack machine to the subnetwork needed to compute the neuron output
-                    //  - re-try to evaluate this node
-                    match neuron_id_to_value.get(source_id) {
-                        None => {
-                            // un-pop the current node, because we can not evaluate it right now
-                            nodes_indices_to_process.push(node_idx);
-                            // figure out wich node to evaluate before evaluating the current node.
-                            let mut sub_network_indices: Vec<usize> = Vec::new();
-                            let mut iota: i32 = 0;
-                            let mut idx = *neuron_id_to_idx.get(source_id)?;
-                            while iota != 1 && idx < self.genome.len() {
-                                iota += self.genome[idx].iota;
-                                sub_network_indices.push(idx);
-                                idx += 1;
-                            }
-                            // append them to the node to evaluate list
-                            nodes_indices_to_process.extend(sub_network_indices.iter());
-                            // keep track of the current forward process
-                            forward_in_process.push(*source_id);
-                            continue 'node_eval;
-                        }
-                        // If we already computed the value of this neuron in this evaluation call
-                        Some(neuron_value) => {
-                            // To get here, either:
-                            // * the neuron was already evalutated way before this step,
-                            // * or we just evaluated it for this node
-                            // If we did, we must pop out first stack value, as we are not interested
-                            // in the sub-network output, by in the value of the root neuron of it.
-                            let mut must_pop_stack = false;
-                            if let Some(neuron_id) = forward_in_process.last() {
-                                must_pop_stack = neuron_id == source_id;
-                            }
-                            if must_pop_stack {
-                                let _ = neuron_input_stack.pop()?;
-                                let _ = forward_in_process.pop()?;
-                            }
-                            // now we can process it
-                            // `neuron_value` is already activated by the Neuron arm.
-                            let value = node.w * neuron_value;
-                            neuron_input_stack.push(value);
-                        }
-                    }
-                }
-                Neuron { id } => {
-                    // Compute the output of this neuron, and update its value
-                    let mut neuron_value: f32 = 0.;
-                    let input_len = 1 - node.iota;
-                    for _ in 0..input_len {
-                        neuron_value += neuron_input_stack.pop()?;
-                    }
-                    // Bounded (ISRU, not ISRLU): an unbounded activation lets weighted paths
-                    // compound until f32 overflows.
-                    neuron_value = neuron_value.isru(self.alpha);
-                    // stores it for jumping connection
-                    neuron_id_to_value.insert(*id, neuron_value);
-                    // store it as an input to the rest ro the genome
-                    neuron_input_stack.push(neuron_value * node.w);
-                }
-                Bias => neuron_input_stack.push(node.w),
-                NaN => {}
-            }
-        }
-        // update the values of each neurons
-        for node in self.genome.iter_mut() {
-            if let Neuron { id } = node.allele {
-                let value = *neuron_id_to_value.get(&id)?;
-                node.value = value;
-            }
-        }
-        Some(neuron_input_stack)
-    }
-
-
-    /// Returns the sub-network corresponding to JumpForward Node to be evaluated as slice of a
-    /// Network.
-    pub fn build_jf_slice(
-        neuron_id: usize,
-        neuron_index: usize,
-        input_vec: &[Node<f32>],
-    ) -> Vec<Node<f32>> {
-        let input_len: usize = input_vec.len();
-        let mut output_vec: Vec<Node<f32>> = Vec::with_capacity(input_len + 1);
-
-        let mut i: usize = 0;
-        let mut iota: i32 = 0;
-
-        while iota != 1 && i < input_len {
-            let node: Node<f32> = input_vec[i].clone();
-
-            match node.allele {
-                Neuron { .. } => {
-                    iota += node.iota;
-                }
-                _ => {
-                    iota += 1;
-                }
-            }
-
-            output_vec.push(node);
-
-            if i >= input_len {
-                println!(
-                    "@build_jf_slice:\n\t>> Genome end reached. Looking for N{} at index {}, but we reached index {} and nothing.",
-                    neuron_id, neuron_index, i
-                );
-                Network::pretty_print(input_vec);
-                panic!("@build_jf_slice:");
-            }
-            i += 1;
-        }
-
-        output_vec.shrink_to_fit();
-        output_vec
-    }
-
 
     /// The spec's "fitter parent": a scored fitness beats NaN, a higher one beats a lower one,
     /// and the first argument wins a tie or two NaNs.
@@ -576,46 +320,29 @@ impl Network<f32> {
         }
     }
 
-
-    /// The child of two networks: the union of their structures, aligned by gin. On a shared
-    /// gin or a shared source key, the fitter parent's gene wins. The child has a clean recurrent
+    /// The child of two networks: the union of their structures, aligned by GIN. On a shared GIN
+    /// or a shared source key, the fitter parent's gene wins. The child has a clean recurrent
     /// state.
-    ///
-    /// # Panics
-    ///
-    /// If a parent's genome doesn't parse, or if the parents' outputs differ: both parents must
-    /// come from one innovation history (the same population's constructors and operators).
-    pub fn crossover(
+    pub(crate) fn crossover(
         network_1: &Network<f32>,
         network_2: &Network<f32>,
         fitness_1: f32,
         fitness_2: f32,
     ) -> Network<f32> {
-        // 1° Build each inputs sub-network into a HashMap and use a Vector to store order
-        // information.
-        // 2° Starting from the end, build each new and updated input sub-network corresponding to
-        // the merge of the common original sub-networks (and remove duplicate during the process).
-        // 3° Update Neuron's iotas using the sub-networks of inputs from (1).
-
-        // From here on, `network_1` is the fitter parent.
         let (network_1, network_2) = if Network::first_is_fitter(fitness_1, fitness_2) {
             (network_1, network_2)
         } else {
             (network_2, network_1)
         };
 
-        // Let's create sub-networks of each Neuron in each Network in one O(L) pass.
         let (n1_order, n1_output_gin_vector, n1_isn_btm) =
             Network::parse_subnetworks(network_1, "crossover: fitter parent genome does not parse");
         let (n2_order, n2_output_gin_vector, n2_isn_btm) =
             Network::parse_subnetworks(network_2, "crossover: second parent genome does not parse");
 
-        // At this point we are going to recombine each sub-network and store them into a lookup
-        // table (HashMap).
         let isn_merged_btm =
             Network::merge_and_update_subnetworks(&n1_order, &n2_order, &n1_isn_btm, &n2_isn_btm);
 
-        // Both parents must share the same output Nodes in the same order.
         assert_eq!(
             n1_output_gin_vector, n2_output_gin_vector,
             "Inconsistency between Network output Nodes."
@@ -624,43 +351,32 @@ impl Network<f32> {
         let mut gin_neuron_map: FnvHashMap<usize, &Node<f32>> =
             FnvHashMap::with_capacity_and_hasher(n1_order.len() + n2_order.len(), Default::default());
         for node in network_2.genome.iter().chain(network_1.genome.iter()) {
-            if let Neuron { .. } = node.allele {
+            if node.is_neuron() {
                 gin_neuron_map.insert(node.gin, node);
             }
         }
 
-        // At last we can recombine them.
         let genome =
             Network::recombine_subnetworks(&n1_output_gin_vector, &gin_neuron_map, &isn_merged_btm);
 
         let mut offspring = Network {
             genome,
             input_map: network_1.input_map.clone(),
-            neuron_map: network_1.neuron_map.clone(),
-            neuron_indices_map: FnvHashMap::default(),
             output_size: network_1.output_size,
             alpha: network_1.alpha,
         };
 
-        // Finally, we need to update each Node's weight in order to prioritize the fittest ones.
         offspring.update_weights(&network_1.genome, &network_2.genome);
-        // A new network has no previous outputs, whatever state its parents were in.
         offspring.reset_state();
-
-        offspring.update();
         offspring
     }
 
-
     /// Parses `network` once in O(L) and returns `(neuron_order, output_gins, inputs_by_neuron_gin)`.
-    fn parse_subnetworks<'a>(
-        network: &'a Network<f32>,
-        expect_msg: &str,
-    ) -> (Vec<usize>, Vec<usize>, FnvHashMap<usize, Vec<&'a Node<f32>>>) {
+    fn parse_subnetworks<'a>(network: &'a Network<f32>, expect_msg: &str) -> ParsedSubnetworks<'a> {
         let parsed = network.parse().expect(expect_msg);
         let mut neuron_order: Vec<usize> = Vec::with_capacity(parsed.len());
         let mut output_gins: Vec<usize> = Vec::with_capacity(network.output_size);
-        let mut inputs_subnetwork_btm: FnvHashMap<usize, Vec<&'a Node<f32>>> =
+        let mut inputs_subnetwork_btm: SubnetworkInputs<'a> =
             FnvHashMap::with_capacity_and_hasher(parsed.len(), Default::default());
 
         for neuron in &parsed {
@@ -681,43 +397,13 @@ impl Network<f32> {
         (neuron_order, output_gins, inputs_subnetwork_btm)
     }
 
-
-    /// Build a sub-network of inputs in a lookup table (HashMap) and store the order in a Vector.
-    ///
-    /// # Panics
-    ///
-    /// If the genome doesn't parse.
-    pub fn build_subnetworks_lookup_table(
-        network: &Network<f32>,
-    ) -> (Vec<usize>, FnvHashMap<usize, Vec<&Node<f32>>>) {
-        let (neuron_order, _, inputs_subnetwork_btm) = Network::parse_subnetworks(
-            network,
-            "build_subnetworks_lookup_table: network genome does not parse",
-        );
-        (neuron_order, inputs_subnetwork_btm)
-    }
-
-
-    pub fn _pp_subnetworks_lookup_table(
-        n_order: &[usize],
-        hm: &FnvHashMap<usize, Vec<&Node<f32>>>,
-    ) {
-        for i in n_order {
-            let sub_net = hm.get(i).unwrap();
-            println!("NGin ({:^3}) :", i);
-            Network::_pretty_print_refs(sub_net);
-        }
-    }
-
-
-    /// Build new subnetwork.
     fn merge_and_update_subnetworks<'a>(
         n1_order: &[usize],
         n2_order: &[usize],
-        n1_subnet_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
-        n2_subnet_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
-    ) -> FnvHashMap<usize, Vec<&'a Node<f32>>> {
-        let mut btm_merged: FnvHashMap<usize, Vec<&'a Node<f32>>> =
+        n1_subnet_btm: &SubnetworkInputs<'a>,
+        n2_subnet_btm: &SubnetworkInputs<'a>,
+    ) -> SubnetworkInputs<'a> {
+        let mut btm_merged: SubnetworkInputs<'a> =
             FnvHashMap::with_capacity_and_hasher(n1_order.len() + n2_order.len(), Default::default());
 
         for &node_gin in n1_order {
@@ -727,31 +413,28 @@ impl Network<f32> {
         }
 
         for &node_gin in n2_order {
-            if !btm_merged.contains_key(&node_gin) {
+            btm_merged.entry(node_gin).or_insert_with(|| {
                 let sub_net_2 = n2_subnet_btm.get(&node_gin).map_or(&[][..], Vec::as_slice);
-                btm_merged.insert(node_gin, Network::merge_input_subnetworks(&[], sub_net_2));
-            }
+                Network::merge_input_subnetworks(&[], sub_net_2)
+            });
         }
 
         btm_merged
     }
 
-
     /// Merges one Neuron's direct inputs from both parents; `sub_net_1` is the fitter parent's.
-    /// Two inputs with the same gin or the same source are one edge: the fitter parent's is kept.
+    /// Two inputs with the same GIN or the same source are one edge: the fitter parent's is kept.
     fn merge_input_subnetworks<'a>(
         sub_net_1: &[&'a Node<f32>],
         sub_net_2: &[&'a Node<f32>],
     ) -> Vec<&'a Node<f32>> {
-        // Fist we need to separate the inputs and neurons Node of each sub-network.
-        // So we gather all the I, JF, JR and B on one side and all the N in the other side.
         let (sub_net_of_input_1, sub_net_of_neuron_1) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_1);
         let (sub_net_of_input_2, mut sub_net_of_neuron_2) =
             Network::separate_input_and_neuron_from_a_subnetwork(sub_net_2);
 
         let mut gins: FnvHashSet<usize> = sub_net_of_input_1.iter().map(|n| n.gin).collect();
-        let mut sources: FnvHashSet<Option<Source>> =
+        let mut sources: FnvHashSet<Source> =
             sub_net_of_input_1.iter().map(|n| n.allele.source()).collect();
         let mut sub_net_of_input_merged: Vec<&Node<f32>> = sub_net_of_input_1;
         for node in sub_net_of_input_2 {
@@ -761,103 +444,77 @@ impl Network<f32> {
                 sub_net_of_input_merged.push(node);
             }
         }
-        sub_net_of_input_merged.sort_by(|a, b| a.gin.cmp(&b.gin));
+        sub_net_of_input_merged.sort_by_key(|a| a.gin);
 
-        // Next we need to focus on the Neuron Nodes.
         let mut sub_net_of_neuron_merged: Vec<&Node<f32>> = sub_net_of_neuron_1;
         sub_net_of_neuron_merged.append(&mut sub_net_of_neuron_2);
-
-        // And then once again, we remove the duplicates.
-        sub_net_of_neuron_merged.sort_by(|a, b| a.gin.cmp(&b.gin));
-        sub_net_of_neuron_merged.dedup_by(|a, b| a.gin.eq(&b.gin));
+        sub_net_of_neuron_merged.sort_by_key(|a| a.gin);
+        sub_net_of_neuron_merged.dedup_by(|a, b| a.gin == b.gin);
 
         let mut merged_sub_net = sub_net_of_input_merged;
         merged_sub_net.append(&mut sub_net_of_neuron_merged);
-
         merged_sub_net
     }
 
-
-    /// Separate input Node (I, JF and JR) and Neuron Node in two Vectors.
     fn separate_input_and_neuron_from_a_subnetwork<'a>(
         sub_net: &[&'a Node<f32>],
     ) -> (Vec<&'a Node<f32>>, Vec<&'a Node<f32>>) {
-        // On one side we gather all the input Nodes: I, JF and JR.
-        let input_nodes: Vec<&Node<f32>> = sub_net
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { .. } = n.allele {
-                    None
-                } else {
-                    Some(*n)
-                }
-            })
-            .collect();
-
-        // And on the other side we gather only the Neuron ones.
-        let neuron_nodes: Vec<&Node<f32>> = sub_net
-            .iter()
-            .filter_map(|n| {
-                if let Neuron { .. } = n.allele {
-                    Some(*n)
-                } else {
-                    None
-                }
-            })
-            .collect();
-
+        let mut input_nodes = Vec::new();
+        let mut neuron_nodes = Vec::new();
+        for &node in sub_net {
+            if node.is_neuron() {
+                neuron_nodes.push(node);
+            } else {
+                input_nodes.push(node);
+            }
+        }
         (input_nodes, neuron_nodes)
     }
 
-
-    /// Recombine the sub-networks into a linear genome.
+    /// Iteratively recombines merged sub-networks into a preorder linear genome without risking
+    /// call-stack overflow on deep networks.
     fn recombine_subnetworks<'a>(
         output_node_gin_vector: &[usize],
         gin_neuron_map: &FnvHashMap<usize, &'a Node<f32>>,
-        merged_sub_net_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
+        merged_sub_net_btm: &SubnetworkInputs<'a>,
     ) -> Vec<Node<f32>> {
-        let mut recombined_genome: Vec<Node<f32>> = Vec::new();
-        Network::recombine_subnetworks_into(
-            output_node_gin_vector,
-            gin_neuron_map,
-            merged_sub_net_btm,
-            &mut recombined_genome,
-        );
-        recombined_genome
-    }
+        enum Frame<'a> {
+            Neuron(usize),
+            Leaf(&'a Node<f32>),
+        }
 
+        let mut out: Vec<Node<f32>> = Vec::new();
+        let mut stack: Vec<Frame<'a>> = output_node_gin_vector
+            .iter()
+            .rev()
+            .map(|&gin| Frame::Neuron(gin))
+            .collect();
 
-    fn recombine_subnetworks_into<'a>(
-        neuron_gins: &[usize],
-        gin_neuron_map: &FnvHashMap<usize, &'a Node<f32>>,
-        merged_sub_net_btm: &FnvHashMap<usize, Vec<&'a Node<f32>>>,
-        out: &mut Vec<Node<f32>>,
-    ) {
-        for gin in neuron_gins {
-            let mut neuron: Node<f32> = (*gin_neuron_map.get(gin).unwrap()).clone();
-            let neurons_inputs = merged_sub_net_btm.get(gin).unwrap();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::Leaf(node) => out.push(node.clone()),
+                Frame::Neuron(gin) => {
+                    let mut neuron: Node<f32> = (*gin_neuron_map.get(&gin).unwrap()).clone();
+                    let inputs = merged_sub_net_btm.get(&gin).unwrap();
+                    neuron.iota = 1 - inputs.len() as i32;
+                    out.push(neuron);
 
-            neuron.iota = 1 - neurons_inputs.len() as i32;
-            out.push(neuron);
-
-            for &input_node in neurons_inputs {
-                if let Neuron { .. } = input_node.allele {
-                    Network::recombine_subnetworks_into(
-                        &[input_node.gin],
-                        gin_neuron_map,
-                        merged_sub_net_btm,
-                        out,
-                    );
-                } else {
-                    out.push(input_node.clone());
+                    for &input_node in inputs.iter().rev() {
+                        if input_node.is_neuron() {
+                            stack.push(Frame::Neuron(input_node.gin));
+                        } else {
+                            stack.push(Frame::Leaf(input_node));
+                        }
+                    }
                 }
             }
         }
+
+        out
     }
 
-
-    /// Takes every gene's weight and step size from the fitter parent (`genome_1`) when it has
-    /// that gin, otherwise from the other one.
+    /// Takes every gene's weight from the fitter parent (`genome_1`) when it has that GIN,
+    /// otherwise from `genome_2`.
     fn update_weights(&mut self, genome_1: &[Node<f32>], genome_2: &[Node<f32>]) {
         let fitter: FnvHashMap<usize, &Node<f32>> = genome_1.iter().map(|n| (n.gin, n)).collect();
         let other: FnvHashMap<usize, &Node<f32>> = genome_2.iter().map(|n| (n.gin, n)).collect();
@@ -867,367 +524,350 @@ impl Network<f32> {
                 .or_else(|| other.get(&node.gin))
                 .expect("every gene of a child comes from a parent");
             node.w = parent.w;
-            node.sigma = parent.sigma;
         }
     }
 
-
-    /// Render an articial neural network to a dot file for a better visualization purpose.
-    /// cf.: https://www.graphviz.org/documentation/.
+    /// Renders this network to a Graphviz DOT file.
+    ///
+    /// See <https://www.graphviz.org/documentation/>.
     pub fn render_to_dot(
         &self,
-        file_name: &str,
+        file_path: impl AsRef<Path>,
         graph_name: &str,
         print_jumper: bool,
         print_weight: bool,
-    ) -> ::std::io::Result<()> {
-        create_parent_directory(file_name)?;
-        let f = File::create(file_name)?;
-        {
-            let mut writer = BufWriter::new(f);
+    ) -> GenResult<()> {
+        let path = file_path.as_ref();
+        crate::ensure_parent_dir(path)?;
+        let f = File::create(path)?;
+        let mut writer = BufWriter::new(f);
 
-            // Write header.
-            writer.write_all(format!("digraph {} {{\n", graph_name).as_bytes())?;
+        let escaped_name = escape_dot_id(graph_name);
+        writeln!(writer, "digraph \"{escaped_name}\" {{")?;
 
-            // Pretty printing setup.
-            {
-                let msg: String = "\trankdir=BT;\n\
-                     \tsplines=spline;\n\
-                     \tratio=1.0;\n\
-                     \tremincross=true;\n\
-                     \tnode [fixedsize=false, remincross=true];\
-                     \n\n"
-                    .to_string();
-                writer.write_all(msg.as_bytes())?;
+        writer.write_all(
+            b"\trankdir=BT;\n\
+              \tsplines=spline;\n\
+              \tratio=1.0;\n\
+              \tremincross=true;\n\
+              \tnode [fixedsize=false, remincross=true];\n\n",
+        )?;
 
-                // Print Inputs.
-                let msg: String = "\tsubgraph cluster_0 {{\n\
-                     \t\tcolor=white;\n\
-                     \t\tnode [style=bold, color=orchid, shape=doublecircle];\n\
-                     \t"
-                .to_string();
-                writer.write_all(msg.as_bytes())?;
+        // Input cluster.
+        writer.write_all(
+            b"\tsubgraph cluster_0 {\n\
+              \t\tcolor=white;\n\
+              \t\tnode [style=bold, color=orchid, shape=doublecircle];\n\
+              \t",
+        )?;
+        for i in 0..self.input_map.len() {
+            write!(writer, "I{i} ")?;
+        }
+        writer.write_all(b";\n\t}\n")?;
 
-                for i in 0..self.input_map.len() {
-                    let msg: String = format!("I{} ", i);
-                    writer.write_all(msg.as_bytes())?;
-                }
-                writer.write_all(";\n\t}\n".as_bytes())?;
+        // Output cluster.
+        writer.write_all(
+            b"\tsubgraph cluster_1 {\n\
+              \t\tcolor=white;\n\
+              \t\tnode [style=bold, color=tomato, shape=doublecircle];\n\
+              \t",
+        )?;
+        for i in 0..self.output_size {
+            write!(writer, "N{i} ")?;
+        }
+        writer.write_all(b";\n\t}\n\n")?;
 
-                // Print Output Nodes.
-                let msg: String = "\tsubgraph cluster_1 {{\n\
-                     \t\tcolor=white;\n\
-                     \t\tnode [style=bold, color=tomato, shape=doublecircle];\n\
-                     \t"
-                .to_string();
-                writer.write_all(msg.as_bytes())?;
-
-                for i in 0..self.output_size {
-                    let msg: String = format!("N{} ", i);
-                    writer.write_all(msg.as_bytes())?;
-                }
-                writer.write_all(";\n\t}\n\n".as_bytes())?;
-
-                let mut empty: bool = true;
-
-                if print_jumper {
-                    // Paint JF.
-                    let msg: String = "\tsubgraph cluster_2 {{\n\
-                         \t\tcolor=white;\n\
-                         \t\tnode [style=solid, color=cornflowerblue, shape=circle];\n\
-                         \t"
-                    .to_string();
-                    writer.write_all(msg.as_bytes())?;
-
-                    for node in &self.genome {
-                        if let JumpForward { source_id } = node.allele {
-                            empty = false;
-                            let msg: String = format!("JF{} ", source_id);
-                            writer.write_all(msg.as_bytes())?;
-                        }
-                    }
-                    if !empty {
-                        writer.write_all(";\n".as_bytes())?;
-                    }
-                    writer.write_all("\t}\n\n".as_bytes())?;
-
-                    // Paint JR.
-                    let msg: String = "\tsubgraph cluster_3 {{\n\
-                         \t\tcolor=white;\n\
-                         \t\tnode [style=solid, color=yellowgreen, shape=circle];\n\
-                         \t"
-                    .to_string();
-                    writer.write_all(msg.as_bytes())?;
-
-                    empty = true;
-                    for node in &self.genome {
-                        if let JumpRecurrent { source_id } = node.allele {
-                            empty = false;
-                            let msg: String = format!("JR{} ", source_id);
-                            writer.write_all(msg.as_bytes())?;
-                        }
-                    }
-                    if !empty {
-                        writer.write_all(b";\n")?;
-                    }
-                    writer.write_all(b"\t}\n\n")?;
-                }
-
-                // Paint all Ouput Neuron Node on the same rank.
-                writer.write_all(b"\t{{ rank=max; ")?;
-                for i in 0..self.output_size {
-                    let msg: String = format!("N{} ", i);
-                    writer.write_all(msg.as_bytes())?;
-                }
-                writer.write_all("};\n".as_bytes())?;
-
-                // Paint all input Node on the same rank.
-                writer.write_all(b"\t{{ rank=min; ")?;
-                for i in 0..self.input_map.len() {
-                    let msg: String = format!("I{} ", i);
-                    writer.write_all(msg.as_bytes())?;
-                }
-                writer.write_all("};\n".as_bytes())?;
-            }
-
-            let input_len: usize = self.genome.len();
-            let input: &Vec<Node<f32>> = &self.genome;
-
-            let mut stack: Vec<String> = Vec::with_capacity(input_len);
-
-            for i in 0..input_len {
-                let node: &Node<f32> = &input[input_len - i - 1];
-
-                match node.allele {
-                    Input { label } => {
-                        stack.push(format!("I{label}", label = label));
-                        if print_weight {
-                            stack.push(format!("[label=\"{w:.3}\"]", w = node.w));
-                        } else {
-                            stack.push("[label=\"\"]".to_string());
-                        }
-                    }
-                    JumpForward { source_id } => {
-                        let _msg: String =
-                            format!("    {t}{i}[label=\"{t}{i}\"];\n", t = "JF", i = source_id);
-                        // writer.write(_msg.as_bytes())?;
-
-                        if print_jumper {
-                            stack.push(format!("JF{id}", id = source_id));
-                        } else {
-                            stack.push(format!("N{id}", id = source_id));
-                        }
-                        if print_weight {
-                            stack.push(format!("[label=\"{w:.3}\"]", w = source_id));
-                        } else {
-                            stack.push("[label=\"\"]".to_string());
-                        }
-                    }
-                    JumpRecurrent { source_id } => {
-                        let _msg: String =
-                            format!("    {t}{i}[label=\"{t}{i}\"];\n", t = "JR", i = source_id);
-                        // writer.write(_msg.as_bytes())?;
-
-                        if print_jumper {
-                            stack.push(format!("JR{id}", id = source_id));
-                        } else {
-                            stack.push(format!("N{id}", id = source_id));
-                        }
-                        if print_weight {
-                            stack.push(format!("[label=\"{w:.3}\"]", w = node.w));
-                        } else {
-                            stack.push("[label=\"\"]".to_string());
-                        }
-                    }
-                    Neuron { id } => {
-                        let neuron_input_number: usize = (1 - node.iota) as usize;
-                        // println!("Dot {} {:#?}", neuron_input_number, node);
-
-                        for _ in 0..neuron_input_number {
-                            let msg: String = format!(
-                                "    {x} -> N{id}{label};\n",
-                                id = id,
-                                label = stack.pop().expect("No more label in stack."),
-                                x = stack.pop().expect("Empty stack."),
-                            );
-
-                            writer.write_all(msg.as_bytes())?;
-                        }
-
-                        stack.push(format!("N{id}", id = id));
-                        if print_weight {
-                            stack.push(format!("[label=\"{w:.3}\"]", w = node.w));
-                        } else {
-                            stack.push("[label=\"\"]".to_string());
-                        }
-                    }
-                    Bias => {
-                        stack.push("B".to_string());
-                        if print_weight {
-                            stack.push(format!("[label=\"{w:.3}\"]", w = node.w));
-                        } else {
-                            stack.push("[label=\"\"]".to_string());
-                        }
-                    }
-                    NaN => {
-                        // Do nothing because the is Not a Node.
-                    }
+        if print_jumper {
+            // Forward jumpers cluster.
+            writer.write_all(
+                b"\tsubgraph cluster_2 {\n\
+                  \t\tcolor=white;\n\
+                  \t\tnode [style=solid, color=cornflowerblue, shape=circle];\n\
+                  \t",
+            )?;
+            let mut empty = true;
+            for node in &self.genome {
+                if let JumpForward { source_id } = node.allele {
+                    empty = false;
+                    write!(writer, "JF{source_id} ")?;
                 }
             }
+            if !empty {
+                writer.write_all(b";\n")?;
+            }
+            writer.write_all(b"\t}\n\n")?;
 
-            // println!("Stack = {:#?}", stack);
-            // Close the graph repsentation.
-            writer.write_all(b"}")?;
-        } // the buffer is flushed once writer goes out of scope
+            // Recurrent jumpers cluster.
+            writer.write_all(
+                b"\tsubgraph cluster_3 {\n\
+                  \t\tcolor=white;\n\
+                  \t\tnode [style=solid, color=yellowgreen, shape=circle];\n\
+                  \t",
+            )?;
+            empty = true;
+            for node in &self.genome {
+                if let JumpRecurrent { source_id } = node.allele {
+                    empty = false;
+                    write!(writer, "JR{source_id} ")?;
+                }
+            }
+            if !empty {
+                writer.write_all(b";\n")?;
+            }
+            writer.write_all(b"\t}\n\n")?;
+        }
 
+        // Align output neurons on the same rank.
+        writer.write_all(b"\t{ rank=max; ")?;
+        for i in 0..self.output_size {
+            write!(writer, "N{i} ")?;
+        }
+        writer.write_all(b"};\n")?;
+
+        // Align input nodes on the same rank.
+        writer.write_all(b"\t{ rank=min; ")?;
+        for i in 0..self.input_map.len() {
+            write!(writer, "I{i} ")?;
+        }
+        writer.write_all(b"};\n")?;
+
+        let mut stack: Vec<(String, String)> = Vec::with_capacity(self.genome.len());
+        let label_for = |w: f32| {
+            if print_weight {
+                format!("[label=\"{w:.3}\"]")
+            } else {
+                "[label=\"\"]".to_string()
+            }
+        };
+
+        for node in self.genome.iter().rev() {
+            match node.allele {
+                Input { label } => {
+                    stack.push((format!("I{label}"), label_for(node.w)));
+                }
+                JumpForward { source_id } => {
+                    let src = if print_jumper {
+                        format!("JF{source_id}")
+                    } else {
+                        format!("N{source_id}")
+                    };
+                    stack.push((src, label_for(node.w)));
+                }
+                JumpRecurrent { source_id } => {
+                    let src = if print_jumper {
+                        format!("JR{source_id}")
+                    } else {
+                        format!("N{source_id}")
+                    };
+                    stack.push((src, label_for(node.w)));
+                }
+                Neuron { id } => {
+                    let arity = 1 - node.iota;
+                    if arity < 0 {
+                        return Err(render_error(format!(
+                            "malformed genome while rendering DOT: negative arity for neuron N{id}"
+                        )));
+                    }
+                    for _ in 0..(arity as usize) {
+                        let (x, label) = stack.pop().ok_or_else(|| {
+                            render_error(format!(
+                                "malformed genome while rendering DOT: stack underflow at neuron N{id}"
+                            ))
+                        })?;
+                        writeln!(writer, "    {x} -> N{id}{label};")?;
+                    }
+                    stack.push((format!("N{id}"), label_for(node.w)));
+                }
+                Bias => {
+                    stack.push(("B".to_string(), label_for(node.w)));
+                }
+            }
+        }
+
+        writer.write_all(b"}\n")?;
+        writer.flush()?;
         Ok(())
     }
 
+    /// Paper example parent 1 (2 inputs, 1 output).
+    #[cfg(test)]
+    pub(crate) fn build_from_example() -> Self {
+        Network::_build_parent1_from_example()
+    }
 
-    /// Pretty print the liear genome on a line.
-    pub fn pretty_print(genome: &[Node<f32>]) {
-        let mut acc: usize = 0;
-        for genome_chunk in genome.chunks(20) {
-            // Print roof.
-            print!("+");
-            for _ in 0..genome_chunk.len() {
-                print!("{:^9}+", format!("{:-^9}", ""));
-            }
-            println!();
-
-            // Print indices.
-            print!("|");
-            for i in 0..genome_chunk.len() {
-                print!("{:^9}|", format!("[{:^4}]", acc + i));
-            }
-            println!();
-            acc += genome_chunk.len();
-
-            // The global innovation number.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!(" ({:^3})", node.gin));
-            }
-            println!();
-
-            // Print Allele and ID.
-            print!("|");
-            for node in genome_chunk.iter() {
-                match node.allele {
-                    Input { label } => print!("{:^9}|", format!(" I{:<3}", label)),
-                    Neuron { id } => print!("{:^9}|", format!(" N{:<3}", id)),
-                    JumpForward { source_id } => print!("{:^9}|", format!(" JF{:<3}", source_id)),
-                    JumpRecurrent { source_id } => print!("{:^9}|", format!(" JR{:<3}", source_id)),
-                    NaN => print!("{:^9}|", format!(" X{:<3}", 'x')),
-                    Bias => print!("{:^9}|", " B"),
-                }
-            }
-            println!();
-
-            // Print depths.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!("d{:<2}", node.depth));
-            }
-            println!();
-
-            // Print weights.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!("w{:.3}", node.w));
-            }
-            println!();
-
-            // Print iotas.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!("{:^3}({})", node.iota, 1 - node.iota));
-            }
-            println!();
-
-            // Print floor.
-            print!("+");
-            for _ in 0..genome_chunk.len() {
-                print!("{:^9}+", format!("{:-^9}", ""));
-            }
-            println!();
-
-            // Print number of inputs.
-            // print!("|");
-            // for node in genome_chunk.iter() {
-            //     print!("{:^9}|", format!("i#{:^3}", 1 - node.iota));
-            // }
-            // println!();
+    #[cfg(test)]
+    pub(crate) fn _build_parent1_from_example() -> Self {
+        let input_map = vec![1.0_f32, 1.0_f32];
+        let genome: Vec<Node<f32>> = vec![
+            Node::new(Neuron { id: 0 }, 1, 0.6, -1, 0),
+            Node::new(Neuron { id: 1 }, 2, 0.8, -1, 1),
+            Node::new(Neuron { id: 3 }, 7, 0.9, -1, 2),
+            Node::new(Input { label: 0 }, 8, 0.1, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Input { label: 1 }, 9, 0.4, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Input { label: 1 }, 3, 0.5, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Neuron { id: 2 }, 4, 0.2, -3, 1),
+            Node::new(JumpForward { source_id: 3 }, 13, 0.3, IOTA_INPUT_VALUE, 2),
+            Node::new(Input { label: 0 }, 5, 0.7, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Input { label: 1 }, 6, 0.8, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(JumpRecurrent { source_id: 0 }, 12, 0.2, IOTA_INPUT_VALUE, 2),
+        ];
+        Network {
+            genome,
+            input_map,
+            output_size: 1,
+            alpha: DEFAULT_ALPHA,
         }
     }
 
-    /// Pretty print the liear genome on a line.
-    pub fn _pretty_print_refs(genome: &[&Node<f32>]) {
-        let mut acc: usize = 0;
-        for genome_chunk in genome.chunks(20) {
-            // Print roof.
-            print!("+");
-            for _ in 0..genome_chunk.len() {
-                print!("{:^9}+", format!("{:-^9}", ""));
-            }
-            println!();
-
-            // Print indices.
-            print!("|");
-            for i in 0..genome_chunk.len() {
-                print!("{:^9}|", format!("[{:^4}]", acc + i));
-            }
-            println!();
-            acc += genome_chunk.len();
-
-            // The global innovation number.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!(" ({:^3})", node.gin));
-            }
-            println!();
-
-            // Print Allele and ID.
-            print!("|");
-            for node in genome_chunk.iter() {
-                match node.allele {
-                    Input { label } => print!("{:^9}|", format!(" I{:<3}", label)),
-                    Neuron { id } => print!("{:^9}|", format!(" N{:<3}", id)),
-                    JumpForward { source_id } => print!("{:^9}|", format!(" JF{:<3}", source_id)),
-                    JumpRecurrent { source_id } => print!("{:^9}|", format!(" JR{:<3}", source_id)),
-                    NaN => print!("{:^9}|", format!(" X{:<3}", 'x')),
-                    Bias => print!("{:^9}|", " B"),
-                }
-            }
-            println!();
-
-            // Print depths.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!("d{:<2}", node.depth));
-            }
-            println!();
-
-            // Print weights.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!("w{:.3}", node.w));
-            }
-            println!();
-
-            // Print iotas.
-            print!("|");
-            for node in genome_chunk.iter() {
-                print!("{:^9}|", format!("{:^3}({})", node.iota, 1 - node.iota));
-            }
-            println!();
-
-            // Print floor.
-            print!("+");
-            for _ in 0..genome_chunk.len() {
-                print!("{:^9}+", format!("{:-^9}", ""));
-            }
-            println!();
+    #[cfg(test)]
+    pub(crate) fn _build_parent2_from_example() -> Self {
+        let input_map = vec![1.0_f32, 1.0_f32];
+        let genome: Vec<Node<f32>> = vec![
+            Node::new(Neuron { id: 0 }, 1, 0.8, -1, 0),
+            Node::new(Neuron { id: 1 }, 2, 1.0, -2, 1),
+            Node::new(JumpRecurrent { source_id: 1 }, 10, 0.3, IOTA_INPUT_VALUE, 1),
+            Node::new(Input { label: 0 }, 11, 0.1, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Input { label: 1 }, 3, 0.7, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Neuron { id: 2 }, 4, 0.9, -1, 1),
+            Node::new(Input { label: 0 }, 5, 0.5, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+            Node::new(Input { label: 1 }, 6, 2.8, IOTA_INPUT_VALUE, INPUT_NODE_DEPTH_VALUE),
+        ];
+        Network {
+            genome,
+            input_map,
+            output_size: 1,
+            alpha: DEFAULT_ALPHA,
         }
+    }
+}
+
+/// Escapes a DOT quoted identifier so quotes, backslashes, and control characters cannot break
+/// syntax.
+fn escape_dot_id(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' | '\r' | '\t' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cge::genes::{b, i, jf, n};
+
+    #[test]
+    fn set_alpha_accepts_zero_and_positive() {
+        let mut net = Network::new(2, 1);
+        assert_eq!(net.alpha(), DEFAULT_ALPHA);
+        net.set_alpha(0.0);
+        assert_eq!(net.alpha(), 0.0);
+        net.set_alpha(2.5);
+        assert_eq!(net.alpha(), 2.5);
+    }
+
+    #[test]
+    #[should_panic(expected = "alpha must be finite and non-negative")]
+    fn set_alpha_rejects_negative() {
+        let mut net = Network::new(2, 1);
+        net.set_alpha(-0.1);
+    }
+
+    #[test]
+    #[should_panic(expected = "alpha must be finite and non-negative")]
+    fn set_alpha_rejects_nan() {
+        let mut net = Network::new(2, 1);
+        net.set_alpha(f32::NAN);
+    }
+
+    #[test]
+    #[should_panic(expected = "alpha must be finite and non-negative")]
+    fn set_alpha_rejects_infinity() {
+        let mut net = Network::new(2, 1);
+        net.set_alpha(f32::INFINITY);
+    }
+
+    #[test]
+    fn render_to_dot_writes_valid_syntax_and_jf_weight() {
+        // N0[N1[I0], JF(1)] with distinct weight 0.375 on JF(1) (source_id = 1).
+        let mut jf_node = jf(1, 4, 1);
+        jf_node.w = 0.375;
+        let net = Network::from_genome(vec![n(0, 1, 2, 0), n(1, 2, 1, 1), i(0, 3), jf_node], 1, 1);
+
+        let path = std::env::temp_dir().join(format!(
+            "fluffy_penguin_dot_test_{}.dot",
+            std::process::id()
+        ));
+        net.render_to_dot(&path, "spec \"quoted\"\nname", true, true)
+            .expect("render_to_dot succeeds");
+        let dot = std::fs::read_to_string(&path).expect("read dot");
+        let _ = std::fs::remove_file(&path);
+
+        assert!(
+            dot.starts_with("digraph \"spec \\\"quoted\\\" name\" {\n"),
+            "unexpected header:\n{dot}"
+        );
+        assert!(!dot.contains("{{"), "unmatched double brace in DOT:\n{dot}");
+        assert!(
+            dot.contains("JF1 -> N0[label=\"0.375\"];"),
+            "JumpForward edge should print node.w (0.375), not source_id (1):\n{dot}"
+        );
+    }
+
+    #[test]
+    fn deep_chain_crossover_is_iterative_on_small_stack() {
+        // Build two compatible chains of depth 2,000, where parent A has a Bias on the deepest
+        // neuron and parent B has Input(1) on the deepest neuron. On a 256 KiB stack the old
+        // recursive recombination (~0.8 MiB frames in debug) would overflow.
+        let depth = 2_000_usize;
+        let make_chain = |extra_leaf: Node<f32>| {
+            let mut genome = Vec::with_capacity(depth + 3);
+            let mut gin = 1_usize;
+            for d in 0..depth {
+                genome.push(n(d, gin, 1, d as u16));
+                gin += 1;
+            }
+            genome.push(n(depth, gin, 2, depth as u16));
+            gin += 1;
+            genome.push(i(0, gin));
+            genome.push(extra_leaf);
+            Network::from_genome(genome, 2, 1)
+        };
+        let extra_gin_a = depth + 3;
+        let extra_gin_b = depth + 4;
+        let mut bias_a = b(extra_gin_a);
+        bias_a.w = 0.25;
+        let mut input_b = i(1, extra_gin_b);
+        input_b.w = 0.75;
+
+        let a = make_chain(bias_a);
+        let b_net = make_chain(input_b);
+        assert!(a.is_valid() && b_net.is_valid());
+
+        let child = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(move || Network::crossover(&a, &b_net, 1.0, 0.5))
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("iterative crossover should not overflow a 256 KiB stack");
+
+        assert!(child.is_valid());
+        assert!(
+            child.genome.iter().any(|g| g.gin == extra_gin_a && g.allele == Bias),
+            "child must inherit parent A's Bias"
+        );
+        assert!(
+            child
+                .genome
+                .iter()
+                .any(|g| g.gin == extra_gin_b && g.allele == Input { label: 1 }),
+            "child must inherit parent B's Input(1)"
+        );
     }
 }
