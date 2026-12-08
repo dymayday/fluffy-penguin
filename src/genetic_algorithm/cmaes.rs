@@ -6,6 +6,7 @@ use rand::distributions::StandardNormal;
 use rand::Rng;
 use std::cmp::Ordering;
 use std::collections::VecDeque;
+use std::ops::Range;
 
 /// Longest history the Stagnation rule looks at.
 const MAX_HISTORY: usize = 20_000;
@@ -38,6 +39,17 @@ pub enum TuningStop {
     Stagnation,
     /// The tuning-step cap was reached.
     Cap,
+}
+
+
+/// A pruning candidate: the coordinate to remove, the mean shifted so that it is exactly 0, and the
+/// fresh decomposition of `C` it was chosen from (never the tuner's lazily refreshed `b`, `d`).
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct PruneCandidate {
+    pub(crate) coordinate: usize,
+    pub(crate) mean: DVector<f64>,
+    pub(crate) b: DMatrix<f64>,
+    pub(crate) d: DVector<f64>,
 }
 
 
@@ -113,33 +125,20 @@ impl Cmaes {
     pub(crate) fn new(mean: &[f64], stds: &[f64]) -> Self {
         assert!(!mean.is_empty() && mean.len() == stds.len(), "one step size per coordinate");
         let n = mean.len();
-        let nf = n as f64;
-        let lambda = 4 + (3.0 * nf.ln()).floor() as usize;
-        let mu = lambda / 2;
-        let raw: Vec<f64> = (1..=mu).map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln()).collect();
-        let sum: f64 = raw.iter().sum();
-        let weights: Vec<f64> = raw.iter().map(|w| w / sum).collect();
-        let mueff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
-        let cs = (mueff + 2.0) / (nf + mueff + 5.0);
-        let ds = 1.0 + 2.0 * (((mueff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + cs;
-        let cc = (4.0 + mueff / nf) / (nf + 4.0 + 2.0 * mueff / nf);
-        let c1 = 2.0 / ((nf + 1.3).powi(2) + mueff);
-        let cmu = (1.0 - c1).min(2.0 * (mueff - 2.0 + 1.0 / mueff) / ((nf + 2.0).powi(2) + mueff));
-        let chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
         let d = DVector::from_column_slice(stds);
         let tol_x = 1e-12 * stds.iter().cloned().fold(0.0, f64::max);
-        Cmaes {
+        let mut es = Cmaes {
             n,
-            lambda,
-            mu,
-            weights,
-            mueff,
-            cs,
-            ds,
-            cc,
-            c1,
-            cmu,
-            chi_n,
+            lambda: 0,
+            mu: 0,
+            weights: Vec::new(),
+            mueff: 0.0,
+            cs: 0.0,
+            ds: 0.0,
+            cc: 0.0,
+            c1: 0.0,
+            cmu: 0.0,
+            chi_n: 0.0,
             mean: DVector::from_column_slice(mean),
             sigma: 1.0,
             c: DMatrix::from_diagonal(&d.map(|s| s * s)),
@@ -164,7 +163,34 @@ impl Cmaes {
             best_history: VecDeque::new(),
             median_history: VecDeque::new(),
             tol_x,
-        }
+        };
+        es.set_constants(n);
+        es
+    }
+
+
+    /// The tutorial's default strategy parameters for dimension `n`.
+    fn set_constants(&mut self, n: usize) {
+        let nf = n as f64;
+        let lambda = 4 + (3.0 * nf.ln()).floor() as usize;
+        let mu = lambda / 2;
+        let raw: Vec<f64> = (1..=mu).map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln()).collect();
+        let sum: f64 = raw.iter().sum();
+        let weights: Vec<f64> = raw.iter().map(|w| w / sum).collect();
+        let mueff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
+        let cs = (mueff + 2.0) / (nf + mueff + 5.0);
+        let c1 = 2.0 / ((nf + 1.3).powi(2) + mueff);
+        self.n = n;
+        self.lambda = lambda;
+        self.mu = mu;
+        self.weights = weights;
+        self.mueff = mueff;
+        self.cs = cs;
+        self.ds = 1.0 + 2.0 * (((mueff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + cs;
+        self.cc = (4.0 + mueff / nf) / (nf + 4.0 + 2.0 * mueff / nf);
+        self.c1 = c1;
+        self.cmu = (1.0 - c1).min(2.0 * (mueff - 2.0 + 1.0 / mueff) / ((nf + 2.0).powi(2) + mueff));
+        self.chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
     }
 
 
@@ -392,9 +418,74 @@ impl Cmaes {
     }
 
 
+    /// The 2009 EANT2 pruning candidate (§IV.B.2): over prunable coordinates `i` and all principal axes
+    /// `j` of a fresh decomposition of `C`, the shift `s_ij = −m_i/(b_ij·d_j)` with the smallest |s|
+    /// (ties: lowest i, then lowest j), and the mean moved by `s·b_j·d_j` with coordinate `i` set to
+    /// exactly 0. `None` if no pair qualifies or the shifted mean isn't finite (also as `f32`). Never
+    /// changes the tuner.
+    pub(crate) fn prune_candidate(&self, prunable: &[bool]) -> Option<PruneCandidate> {
+        debug_assert_eq!(prunable.len(), self.n);
+        let (_, b, eigenvalues) = decompose(&self.c, self.n).ok()?;
+        let d = eigenvalues.map(f64::sqrt);
+        let mut best: Option<(f64, usize, usize)> = None;
+        for i in (0..self.n).filter(|&i| prunable[i]) {
+            for j in 0..self.n {
+                let s = -self.mean[i] / (b[(i, j)] * d[j]);
+                if s.is_finite() && best.map_or(true, |(smallest, _, _)| s.abs() < smallest) {
+                    best = Some((s.abs(), i, j));
+                }
+            }
+        }
+        let (_, i, j) = best?;
+        let s = -self.mean[i] / (b[(i, j)] * d[j]);
+        let mut mean = &self.mean + b.column(j) * (s * d[j]);
+        mean[i] = 0.0;
+        if mean.iter().all(|v| v.is_finite() && (*v as f32).is_finite()) {
+            Some(PruneCandidate { coordinate: i, mean, b, d })
+        } else {
+            None
+        }
+    }
+
+
+    /// Continues the run without the `removed` coordinates (an accepted prune), from the candidate's
+    /// shifted mean. The covariance becomes the one conditioned on the removed weights being 0,
+    /// `((C⁻¹)_KK)⁻¹`, computed through a thin SVD of the candidate's fresh factors. `p_σ` keeps its
+    /// kept entries, `p_c` and the score histories restart, and the strategy parameters follow the new
+    /// dimension; σ, σ̄ and the counters carry on. If the reduced distribution isn't valid, the run
+    /// stops with `Numerical` and nothing else changes.
+    pub(crate) fn remove(&mut self, removed: Range<usize>, candidate: &PruneCandidate) {
+        debug_assert!(self.z.is_empty(), "removals happen between steps");
+        debug_assert!(!removed.is_empty() && removed.end <= self.n && removed.len() < self.n);
+        match reduce(&candidate.b, &candidate.d, &removed) {
+            Some((c, b, d)) => {
+                let kept = |v: &DVector<f64>| {
+                    DVector::from_iterator(v.len() - removed.len(), (0..v.len()).filter(|k| !removed.contains(k)).map(|k| v[k]))
+                };
+                let k = self.n - removed.len();
+                self.mean = kept(&candidate.mean);
+                self.ps = kept(&self.ps);
+                self.pc = DVector::zeros(k);
+                self.c = c;
+                self.b = b;
+                self.d = d;
+                self.eigen_at = self.updates;
+                self.best_history.clear();
+                self.median_history.clear();
+                self.falls = 0;
+                self.prune_due = false;
+                self.fresh_from = self.updates;
+                self.set_constants(k);
+                self.stop = None;
+            }
+            None => self.stop = Some(TuningStop::Numerical),
+        }
+    }
+
+
     /// Decomposes the current `C` now, without counting as an update. Returns the condition
-    /// number. On failure nothing changes. Pruning (project 3) calls it after editing `C`.
-    #[allow(dead_code)]
+    /// number. On failure nothing changes.
+    #[cfg(test)]
     pub(crate) fn refresh_eigen(&mut self) -> Result<f64, TuningStop> {
         let (c, b, eigenvalues) = decompose(&self.c, self.n)?;
         self.c = c;
@@ -414,14 +505,7 @@ impl Cmaes {
 /// `c` symmetrised (off-diagonal pairs averaged without overflow), its eigenvectors and its
 /// eigenvalues, or `Numerical` if any of them isn't finite or an eigenvalue isn't positive.
 fn decompose(c: &DMatrix<f64>, n: usize) -> Result<(DMatrix<f64>, DMatrix<f64>, DVector<f64>), TuningStop> {
-    let mut sym = c.clone();
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let average = 0.5 * c[(i, j)] + 0.5 * c[(j, i)];
-            sym[(i, j)] = average;
-            sym[(j, i)] = average;
-        }
-    }
+    let sym = symmetrised(c);
     if sym.iter().any(|v| !v.is_finite()) {
         return Err(TuningStop::Numerical);
     }
@@ -432,6 +516,49 @@ fn decompose(c: &DMatrix<f64>, n: usize) -> Result<(DMatrix<f64>, DMatrix<f64>, 
         Ok((sym, eigen.eigenvectors, eigen.eigenvalues))
     } else {
         Err(TuningStop::Numerical)
+    }
+}
+
+
+/// `c` with each off-diagonal pair averaged as `0.5·c_ij + 0.5·c_ji` (never `(c_ij + c_ji)/2`, which
+/// can overflow).
+fn symmetrised(c: &DMatrix<f64>) -> DMatrix<f64> {
+    let mut sym = c.clone();
+    for i in 0..c.nrows() {
+        for j in (i + 1)..c.ncols() {
+            let average = 0.5 * c[(i, j)] + 0.5 * c[(j, i)];
+            sym[(i, j)] = average;
+            sym[(j, i)] = average;
+        }
+    }
+    sym
+}
+
+
+/// The covariance `C = B·D²·Bᵀ` conditioned on the `removed` coordinates being 0, `((C⁻¹)_KK)⁻¹`, as
+/// `(C', B', D')`. With `D̃ = D/min(d)` and the thin SVD `B_K·D̃⁻¹ = U·Σ·Vᵀ`: `B' = U` and
+/// `D' = min(d)·Σ⁻¹`, so the condition number involved is only `√κ(C)`. `None` unless every input and
+/// output is finite and every `D'` is positive (the SVD is unordered, so it never sorts a NaN).
+fn reduce(b: &DMatrix<f64>, d: &DVector<f64>, removed: &Range<usize>) -> Option<(DMatrix<f64>, DMatrix<f64>, DVector<f64>)> {
+    let n = d.len();
+    if !d.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    let dmin = d.min();
+    let kept: Vec<usize> = (0..n).filter(|k| !removed.contains(k)).collect();
+    let a = DMatrix::from_fn(kept.len(), n, |r, j| b[(kept[r], j)] * (dmin / d[j]));
+    if !a.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let svd = a.try_svd_unordered(true, false, f64::EPSILON, 1000 * n)?;
+    let b_new = svd.u?;
+    let d_new = svd.singular_values.map(|s| dmin / s);
+    let c_new = symmetrised(&(&b_new * DMatrix::from_diagonal(&d_new.map(|v| v * v)) * b_new.transpose()));
+    let finite = b_new.iter().chain(c_new.iter()).all(|v| v.is_finite());
+    if finite && d_new.iter().all(|v| v.is_finite() && *v > 0.0) {
+        Some((c_new, b_new, d_new))
+    } else {
+        None
     }
 }
 
@@ -1077,5 +1204,243 @@ mod tests {
         assert!(!es.prune_due, "starting a step expires a due attempt");
         es.prune_due = true;
         assert!(!es.attempt_due(cap), "never mid-step");
+    }
+
+    /// The spec's candidate by brute force: argmin |s_ij| over prunable i and all j (ties: lowest i,
+    /// then lowest j), on a fresh decomposition of `c`, and its shifted mean.
+    fn brute_candidate(es: &Cmaes, prunable: &[bool]) -> Option<(usize, DVector<f64>)> {
+        let (_, b, eigenvalues) = decompose(&es.c, es.n).ok()?;
+        let d = eigenvalues.map(f64::sqrt);
+        let mut best: Option<(f64, usize, usize)> = None;
+        for i in (0..es.n).filter(|&i| prunable[i]) {
+            for j in 0..es.n {
+                let s = -es.mean[i] / (b[(i, j)] * d[j]);
+                if s.is_finite() && best.map_or(true, |(a, _, _)| s.abs() < a) {
+                    best = Some((s.abs(), i, j));
+                }
+            }
+        }
+        let (_, i, j) = best?;
+        let s = -es.mean[i] / (b[(i, j)] * d[j]);
+        let mut m = &es.mean + b.column(j) * (s * d[j]);
+        m[i] = 0.0;
+        Some((i, m))
+    }
+
+    #[test]
+    fn candidate_is_the_prunable_argmin() {
+        let mut es = Cmaes::new(&[0.4, -0.7, 0.2], &[1.0; 3]);
+        es.c = DMatrix::from_row_slice(3, 3, &[1.0, 0.6, 0.2, 0.6, 2.0, -0.5, 0.2, -0.5, 0.5]);
+        let before = es.clone();
+
+        let all = [true; 3];
+        let cand = es.prune_candidate(&all).expect("a candidate");
+        let (i, m) = brute_candidate(&es, &all).expect("brute force");
+        assert_eq!(cand.coordinate, i);
+        assert!(cand.mean.iter().zip(m.iter()).all(|(a, b)| close(*a, *b, 1e-12)), "{} vs {}", cand.mean, m);
+        assert_eq!(cand.mean[i], 0.0);
+        assert_eq!(es, before, "choosing never changes the tuner");
+
+        let mut restricted = all;
+        restricted[i] = false;
+        let cand = es.prune_candidate(&restricted).expect("a candidate");
+        let (j, m) = brute_candidate(&es, &restricted).expect("brute force");
+        assert_ne!(cand.coordinate, i);
+        assert_eq!(cand.coordinate, j);
+        assert!(cand.mean.iter().zip(m.iter()).all(|(a, b)| close(*a, *b, 1e-12)));
+
+        es.c = DMatrix::from_diagonal(&DVector::from_column_slice(&[1.0, 4.0, 0.25]));
+        let cand = es.prune_candidate(&all).expect("a candidate");
+        let mut expected = es.mean.clone();
+        expected[cand.coordinate] = 0.0;
+        assert_eq!(cand.mean, expected, "on a diagonal C only the coordinate itself moves");
+
+        assert_eq!(es.prune_candidate(&[false; 3]), None);
+    }
+
+    #[test]
+    fn candidate_that_overflows_f32_is_none() {
+        let mut es = Cmaes::new(&[3e38, 3e38, 0.0], &[1.0; 3]);
+        es.c = DMatrix::from_row_slice(3, 3, &[1.0, -0.9, 0.0, -0.9, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        let mask = [true, false, false];
+        let (_, m) = brute_candidate(&es, &mask).expect("brute force");
+        assert!(m.iter().all(|v| v.is_finite()), "precondition: finite in f64: {}", m);
+        assert!(m.iter().any(|v| !(*v as f32).is_finite()), "precondition: not finite as f32: {}", m);
+        assert_eq!(es.prune_candidate(&mask), None);
+    }
+
+    #[test]
+    fn remove_conditions_on_the_removed_weights() {
+        let mut es = Cmaes::new(&[0.5, -0.3, 0.8, 0.1], &[1.0; 4]);
+        let mut rng = StdRng::seed_from_u64(24);
+        for _ in 0..3 {
+            let xs: Vec<DVector<f64>> = (0..es.lambda).map(|_| es.ask(&mut rng).expect("not stopped").1).collect();
+            for (k, x) in xs.iter().enumerate() {
+                es.tell(k, Some(sphere(x)));
+            }
+        }
+        es.c = DMatrix::from_row_slice(4, 4, &[
+            2.0, 0.3, -0.2, 0.1,
+            0.3, 1.5, 0.4, -0.3,
+            -0.2, 0.4, 1.0, 0.2,
+            0.1, -0.3, 0.2, 0.8,
+        ]);
+        let stale = &es.b * DMatrix::from_diagonal(&es.d.map(|v| v * v)) * es.b.transpose();
+        assert!((stale - &es.c).amax() > 1e-3, "precondition: the tuner's B, D are stale");
+        es.falls = 42;
+        es.prune_due = true;
+        es.fresh_from = 1;
+        es.tol_x = 3e-9;
+        es.stop = Some(TuningStop::TolFun);
+        assert!(!es.best_history.is_empty() && es.pc.amax() > 0.0, "precondition: non-trivial state");
+        let cand = es.prune_candidate(&[false, true, false, false]).expect("a candidate");
+        assert_eq!(cand.coordinate, 1);
+
+        let inverse = es.c.clone().try_inverse().expect("SPD");
+        for removed in vec![1..2, 1..3] {
+            let kept: Vec<usize> = (0..4).filter(|k| !removed.contains(k)).collect();
+            let mut e = es.clone();
+            e.remove(removed.clone(), &cand);
+            let expected_c = inverse.select_rows(kept.iter()).select_columns(kept.iter()).try_inverse().expect("SPD");
+            let scale = expected_c.amax();
+            assert!((&e.c - &expected_c).amax() <= 1e-9 * scale, "{:?}: c {} vs {}", removed, e.c, expected_c);
+            let rebuilt = &e.b * DMatrix::from_diagonal(&e.d.map(|v| v * v)) * e.b.transpose();
+            assert!((rebuilt - &e.c).amax() <= 1e-9 * scale, "{:?}: B·D²·Bᵀ", removed);
+            assert_eq!(e.mean, cand.mean.select_rows(kept.iter()));
+            assert_eq!(e.ps, es.ps.select_rows(kept.iter()));
+            assert_eq!(e.pc, DVector::zeros(kept.len()));
+            assert_eq!(e.eigen_at, e.updates);
+            assert!(e.best_history.is_empty() && e.median_history.is_empty());
+            assert_eq!((e.falls, e.prune_due, e.fresh_from, e.stop), (0, false, e.updates, None));
+            assert_eq!(
+                (e.sigma, e.sigma_bar, e.steps, e.updates, e.tol_x),
+                (es.sigma, es.sigma_bar, es.steps, es.updates, 3e-9)
+            );
+            let fresh = Cmaes::new(&vec![0.0; kept.len()], &vec![1.0; kept.len()]);
+            assert_eq!(
+                (e.n, e.lambda, e.mu, &e.weights, e.mueff, e.cs, e.ds, e.cc, e.c1, e.cmu, e.chi_n),
+                (fresh.n, fresh.lambda, fresh.mu, &fresh.weights, fresh.mueff, fresh.cs, fresh.ds, fresh.cc, fresh.c1, fresh.cmu, fresh.chi_n)
+            );
+            let values: Vec<Option<f64>> = (0..e.lambda).map(|k| Some(k as f64)).collect();
+            step(&mut e, &mut rng, &values);
+            assert_eq!(e.updates, es.updates + 1, "{:?}: the first update at the new size committed", removed);
+            assert!(no_nan(&e));
+        }
+    }
+
+    #[test]
+    fn remove_repairs_ill_conditioning() {
+        let (a, b) = (1e14, 1.0);
+        let c = DMatrix::from_row_slice(3, 3, &[
+            0.5 * (a + b), 0.5 * (b - a), 0.0,
+            0.5 * (b - a), 0.5 * (a + b), 0.0,
+            0.0, 0.0, 1.0,
+        ]);
+        let r = 0.5_f64.sqrt();
+        let mut es = Cmaes::new(&[0.3, 0.2, 0.1], &[1.0; 3]);
+        es.c = c.clone();
+        let analytical = PruneCandidate {
+            coordinate: 1,
+            mean: DVector::from_column_slice(&[0.3, 0.0, 0.1]),
+            b: DMatrix::from_row_slice(3, 3, &[r, r, 0.0, -r, r, 0.0, 0.0, 0.0, 1.0]),
+            d: DVector::from_column_slice(&[1e7, 1.0, 1.0]),
+        };
+        es.remove(1..2, &analytical);
+        assert_eq!(es.stop, None);
+        assert!(close(es.c[(0, 0)], 2.0 * a * b / (a + b), 1e-6), "variance {}", es.c[(0, 0)]);
+
+        let mut es = Cmaes::new(&[0.3, 0.2, 0.1], &[1.0; 3]);
+        es.c = c;
+        let cand = es.prune_candidate(&[false, true, false]).expect("a candidate");
+        es.remove(1..2, &cand);
+        assert_eq!(es.stop, None);
+        let eigenvalues = es.c.clone().symmetric_eigen().eigenvalues;
+        let condition = eigenvalues.max() / eigenvalues.min();
+        assert!(condition < 10.0, "condition {} ({})", condition, eigenvalues);
+    }
+
+    #[test]
+    fn repeated_pruning_reaches_the_redundant_core() {
+        let mut rng = StdRng::seed_from_u64(42);
+        let a = DMatrix::<f64>::from_fn(4, 10, |_, _| rng.sample(StandardNormal));
+        let x_star = DVector::<f64>::from_fn(10, |_, _| rng.sample(StandardNormal)) * 10.0;
+        let y = &a * &x_star;
+        let cost = |kept: &[usize], x: &DVector<f64>| {
+            let mut full = DVector::zeros(10);
+            for (k, &slot) in kept.iter().enumerate() {
+                full[slot] = x[k];
+            }
+            1.0 + (&a * full - &y).norm_squared()
+        };
+        let cap = 50_000;
+        for seed in 1..=5 {
+            let mut es = Cmaes::new(&[0.0; 10], &[0.1; 10]);
+            let mut kept: Vec<usize> = (0..10).collect();
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut best = f64::INFINITY;
+            let mut stops = Vec::new();
+            let mut ended_on_rejection = false;
+            loop {
+                if es.attempt_due(cap) {
+                    match es.prune_candidate(&vec![true; es.n]) {
+                        Some(cand) => {
+                            let e = cost(&kept, &cand.mean);
+                            if e <= best + 0.001 * best.abs() {
+                                let i = cand.coordinate;
+                                es.remove(i..i + 1, &cand);
+                                kept.remove(i);
+                                best = e;
+                                continue;
+                            }
+                            if es.stop.is_some() {
+                                ended_on_rejection = true;
+                                break;
+                            }
+                            es.prune_due = false;
+                        }
+                        None if es.stop.is_some() => break,
+                        None => es.prune_due = false,
+                    }
+                }
+                if es.stop.is_some() || es.steps >= cap {
+                    break;
+                }
+                for _ in 0..es.lambda {
+                    let (k, x) = es.ask(&mut rng).expect("not stopped");
+                    let value = cost(&kept, &x);
+                    best = best.min(value);
+                    es.tell(k, Some(value));
+                }
+                if let Some(stop) = es.stop {
+                    stops.push((es.steps, es.n, stop));
+                }
+            }
+            let report = format!("seed {}: n {} kept {:?} best {} stops {:?} steps {}", seed, es.n, kept, best, stops, es.steps);
+            assert_eq!(es.n, 4, "{}", report);
+            assert!(ended_on_rejection, "{}", report);
+            assert!(best <= 1.0 + 1e-6, "{}", report);
+        }
+    }
+
+    #[test]
+    fn failed_reduction_stops_numerical() {
+        let es = Cmaes::new(&[0.3, 0.2, 0.1], &[1.0; 3]);
+        let zero_row = PruneCandidate {
+            coordinate: 0,
+            mean: es.mean.clone(),
+            b: DMatrix::from_row_slice(3, 3, &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]),
+            d: DVector::from_element(3, 1.0),
+        };
+        let a = zero_row.b.select_rows([1, 2].iter());
+        let svd = a.try_svd_unordered(true, false, f64::EPSILON, 3000).expect("converges");
+        assert!(svd.singular_values.iter().any(|&v| v == 0.0), "precondition: a zero singular value: {}", svd.singular_values);
+        let zero_d = PruneCandidate { d: DVector::from_column_slice(&[1.0, 0.0, 1.0]), b: DMatrix::identity(3, 3), ..zero_row.clone() };
+        for cand in &[zero_row, zero_d] {
+            let mut e = es.clone();
+            e.remove(0..1, cand);
+            let mut expected = es.clone();
+            expected.stop = Some(TuningStop::Numerical);
+            assert_eq!(e, expected, "{:?}", cand);
+        }
     }
 }
