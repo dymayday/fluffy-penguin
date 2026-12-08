@@ -39,7 +39,6 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
     // let output_size: usize = 3;
 
     let structural_mutation_size: usize = 30;
-    let parametric_mutation_size: usize = 100;
 
     // let input_vector: Vec<f32> = vec![1.0; input_size];
     // let mut pop: Population<f32> = Population::new(
@@ -79,17 +78,22 @@ fn _dev_population(pretty_print: bool, visualize: bool, print_jumper: bool, prin
             pop.render("examples/", print_jumper, print_weights);
         }
 
-        for _ in 0..parametric_mutation_size {
+        // Tune every specimen's weights until each one stops, scoring only those still tuning.
+        while !pop.is_tuned() {
             gen += 1;
             pop.exploitation();
-            // Score every proposal, or the next exploitation() discards it.
-            for specimen in pop.species.iter_mut() {
+            for specimen in pop.species.iter_mut().filter(|s| !s.is_tuned()) {
                 specimen.ann.update_input(&input_vector);
                 specimen.fitness = specimen.evaluate()[0];
             }
         }
 
+        let before = pop.generation_counter;
         pop.evolve();
+        if pop.generation_counter == before {
+            eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
+            std::process::exit(1);
+        }
         gen += 1;
     }
 }
@@ -322,7 +326,6 @@ fn _test_population_selection(
     let input_size: usize = 8;
     let output_size: usize = 9;
     let mutation_size: usize = 800;
-    let cycle_per_structure = 100;
     let cycle_stop: usize = 1;
 
     // let mut population: Population<f32> =
@@ -362,12 +365,17 @@ fn _test_population_selection(
             }
 
             population.exploitation();
-            // Score after exploitation(), which leaves the fitness unscored (NaN).
-            for specimen in population.species.iter_mut() {
+            // Score every specimen still tuning (exploitation() leaves its fitness NaN).
+            for specimen in population.species.iter_mut().filter(|s| !s.is_tuned()) {
                 specimen.fitness = thread_rng().gen_range(0_i32, 101_i32) as f32;
             }
-            if (_smi + 1) % cycle_per_structure == 0 {
+            if population.is_tuned() {
+                let before = population.generation_counter;
                 population.evolve();
+                if population.generation_counter == before {
+                    eprintln!("evolve() can't advance: no specimen has a real (non-NaN) score");
+                    std::process::exit(1);
+                }
                 population.render("tmp/", print_jumper, print_weights);
             }
         }

@@ -53,30 +53,31 @@ let output_size: usize = 9;
 
 let mut population: Population<f32> = Population::new(population_size, input_size, output_size);
 
-// Structure step every k cycles.
-let cycle_per_structure = 50;
-
-for cycle in 1.. {
-    // Try new weights on every specimen.
+loop {
+    // Gives each specimen still tuning its next weights to try (CMA-ES), and sets its fitness to NaN.
     population.exploitation();
 
-    // The score/fitness function is yours to implement: score every specimen after each
-    // exploitation(). A high value needs to represent a better fitness.
-    for specimen in population.species.iter_mut() {
+    // The score/fitness function is yours to implement: score every specimen still tuning, in
+    // place. A high value needs to represent a better fitness.
+    for specimen in population.species.iter_mut().filter(|s| !s.is_tuned()) {
         specimen.fitness = compute_specimen_fitness(specimen);
     }
 
-    // EANT2's structure step: keep the best structures, add children one change away from them.
-    if cycle % cycle_per_structure == 0 {
+    // EANT2's structure step, once every structure's weights have been tuned until a stopping rule
+    // fired: keep the best structures, add children one change away from them.
+    if population.is_tuned() {
         population.evolve();
     }
 }
 ```
 
 A few rules keep the search honest:
-- Use k ≥ 2, so each new structure gets at least one weight proposal before it's judged.
+- Score each specimen in place (or on a copy of `specimen.ann`), never on a clone of the whole specimen: a clone copies its tuning state.
 - Scores must stay comparable from one cycle to the next: don't change the task data or a network setting such as `alpha` mid-run.
-- Saving right after `evolve()` loses nothing. Saving mid-cycle may drop the accepted weights of the last cycle.
+- Save right after `evolve()`. Mid-tuning, a specimen's genome holds the candidate being tried, not its best weights. Tuning state is never saved: a loaded specimen restarts tuning from its saved weights.
+- If your scoring function only returns NaN, every specimen finishes tuning unscored and `evolve()` can't advance (`generation_counter` stays put).
+- Each specimen's tuning stops by itself (`specimen.tuning_stop()` says why), or after `set_max_tuning_steps()` CMA-ES steps (10,000 by default). Calling `evolve()` earlier, every k cycles, also works: seeds carry their unfinished tuning into the next generation.
+- CMA-ES keeps an n×n covariance matrix per specimen (about 2·n² `f64`s, 1.4 MB at n = 300) and decomposes it in O(n³) every few steps, so keep networks to a few hundred weights.
 
 The *score/fitness* function is the representation of 'how well an _individual_ performs' in a population for the defined problem. A high value means a high fit.
 
@@ -113,7 +114,7 @@ You can run a simple math equation fitting by running:
 cargo run --example basic --release
 ```
 
-The MNIST example is still a work in progress at the moment and need some serious work on the score/fitness algorithm, but you can still run it with:
+The MNIST example is still a work in progress at the moment and need some serious work on the score/fitness algorithm, but you can still run it with (it shrinks the images to 7×7, so the networks stay small enough for CMA-ES):
 
 ```bash
 cargo run --example mnist --release
@@ -121,7 +122,8 @@ cargo run --example mnist --release
 
 ## TODO
 
-- [ ] Implement CMA-ES (Covariance Matrix Adaptation - Evolution Strategy) and its multi-objective optimization (MO-CMA-ES).
+- [X] Implement CMA-ES (Covariance Matrix Adaptation - Evolution Strategy) for weight tuning.
+- [ ] Implement its multi-objective optimization (MO-CMA-ES).
 - [ ] Add advanced scoring methods (looking into python's scikit-learn library might be a good start).
 - [ ] Implement the EANT2 pruning method of unnecessary connections during neuro-evolution.
 - [ ] Improve API documentation.

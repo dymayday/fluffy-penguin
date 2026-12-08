@@ -160,10 +160,12 @@ impl Population<f32> {
     }
 
 
-    /// EANT2's structure step. Settles every specimen's last try, keeps up to `lambda` seeds
-    /// (best accepted fitness first, then the shortest genome; at most 1 copy of a structure and
-    /// 2 similar ones), and refills the population with children one structural change away
-    /// from a seed. Does nothing but settle when fewer than 2 specimens exist or none is scored.
+    /// EANT2's structure step, meant to run once `is_tuned()`. Settles every specimen (records any
+    /// pending score and puts its best weights back), keeps up to `lambda` seeds (best fitness
+    /// first, then the shortest genome; at most 1 copy of a structure and 2 similar ones), and
+    /// refills the population with unscored children one structural change away from a seed.
+    /// Seeds keep their tuning state; children start fresh. Does nothing but settle when fewer
+    /// than 2 specimens exist or none is scored.
     pub fn evolve(&mut self) {
         self.species.iter_mut().for_each(|s| s.settle());
         let size = self.species.len();
