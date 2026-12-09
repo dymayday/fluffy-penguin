@@ -94,10 +94,44 @@ impl<T> Node<T> {
     }
 }
 
+impl<T> Node<T> {
+    /// For a [`Allele::Neuron`], returns how many direct inputs it has; `None` for every other gene.
+    ///
+    /// ```
+    /// use fluffy_penguin::cge::Network;
+    ///
+    /// let net = Network::new(3, 1);
+    /// assert_eq!(net.genome()[0].input_count(), Some(3));
+    /// assert_eq!(net.genome()[1].input_count(), None);
+    /// ```
+    pub fn input_count(&self) -> Option<usize> {
+        self.is_neuron().then(|| (1 - self.iota) as usize)
+    }
+}
+
 impl<T: Copy> Node<T> {
     /// Returns the synaptic weight of this gene.
     pub fn weight(&self) -> T {
         self.w
+    }
+
+    /// For a [`Allele::Neuron`], returns its output from the network's last evaluation (`0` before
+    /// the first and after [`reset_state`](crate::cge::Network::reset_state)); `None` for every other
+    /// gene.
+    ///
+    /// ```
+    /// use fluffy_penguin::cge::Network;
+    ///
+    /// let mut net = Network::new(2, 1);
+    /// assert_eq!(net.genome()[0].value(), Some(0.0));
+    /// assert_eq!(net.genome()[1].value(), None);
+    /// net.update_input(&[0.5, -0.25]);
+    /// let output = net.evaluate()[0];
+    /// let root = &net.genome()[0];
+    /// assert_eq!(root.value().unwrap() * root.weight(), output);
+    /// ```
+    pub fn value(&self) -> Option<T> {
+        self.is_neuron().then_some(self.value)
     }
 }
 
