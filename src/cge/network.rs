@@ -57,6 +57,22 @@ impl<T> Network<T> {
     pub fn output_size(&self) -> usize {
         self.output_size
     }
+
+    /// Returns the input vector the network stores: the one given by the last
+    /// [`update_input`](Network::update_input), which the next [`evaluate`](Network::evaluate)
+    /// reads. All `0` for a freshly built network; [`reset_state`](Network::reset_state) keeps it.
+    ///
+    /// ```
+    /// use fluffy_penguin::cge::Network;
+    ///
+    /// let mut net = Network::new(2, 1);
+    /// assert_eq!(net.input(), [0.0, 0.0]);
+    /// net.update_input(&[0.5, -0.25]);
+    /// assert_eq!(net.input(), [0.5, -0.25]);
+    /// ```
+    pub fn input(&self) -> &[T] {
+        &self.input_map
+    }
 }
 
 impl Network<f32> {
@@ -954,5 +970,78 @@ mod tests {
             "expected rank=max for N42:\n{dot}"
         );
         assert!(!dot.contains("N0 "), "must not invent phantom N0:\n{dot}");
+    }
+
+    #[test]
+    fn fresh_neurons_report_their_input_count() {
+        let net = Network::new(11, 3);
+        let neurons: Vec<_> = net.genome().iter().filter(|n| n.is_neuron()).collect();
+        assert_eq!(neurons.len(), 3);
+        for node in net.genome() {
+            let expected = node.is_neuron().then_some(11);
+            assert_eq!(node.input_count(), expected);
+        }
+    }
+
+    #[test]
+    fn input_count_follows_the_genome() {
+        let net = Network::build_from_example();
+        let counts: Vec<(usize, Option<usize>)> = net
+            .genome()
+            .iter()
+            .filter(|n| n.is_neuron())
+            .map(|n| (n.gin(), n.input_count()))
+            .collect();
+        assert_eq!(counts, [(1, Some(2)), (2, Some(2)), (7, Some(2)), (4, Some(4))]);
+    }
+
+    #[test]
+    fn value_is_a_neurons_last_output() {
+        let mut net = Network::build_from_example();
+        for node in net.genome() {
+            assert_eq!(node.value(), node.is_neuron().then_some(0.0));
+        }
+        net.update_input(&[0.5, -1.5]);
+        let outputs = net.evaluate();
+        let roots: Vec<f32> = net
+            .genome()
+            .iter()
+            .take(1)
+            .map(|n| n.value().unwrap() * n.weight())
+            .collect();
+        assert_eq!(roots, outputs);
+        for node in net.genome() {
+            match node.value() {
+                Some(v) => assert!(node.is_neuron() && v.is_finite()),
+                None => assert!(!node.is_neuron()),
+            }
+        }
+
+        let mut fresh = Network::new(4, 3);
+        fresh.update_input(&[0.5, -1.0, 2.0, 0.25]);
+        let outputs = fresh.evaluate();
+        let roots: Vec<f32> = fresh
+            .genome()
+            .iter()
+            .filter(|n| n.is_neuron())
+            .map(|n| n.value().unwrap() * n.weight())
+            .collect();
+        assert_eq!(roots, outputs);
+    }
+
+    #[test]
+    fn input_is_the_stored_input_vector() {
+        let mut net = Network::new(4, 2);
+        assert_eq!(net.input(), [0.0; 4]);
+        let x = [0.5, -1.0, 2.0, 0.25];
+        net.update_input(&x);
+        assert_eq!(net.input(), x);
+        net.evaluate();
+        assert_eq!(net.input(), x);
+        net.reset_state();
+        assert_eq!(net.input(), x);
+        for node in net.genome().iter().filter(|n| n.is_neuron()) {
+            assert_eq!(node.value(), Some(0.0));
+        }
     }
 }
