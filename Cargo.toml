@@ -1,6 +1,6 @@
 [package]
 name = "fluffy-penguin"
-version = "0.3.0"
+version = "0.4.0"
 authors = ["meidhy <dymayday@gmail.com>"]
 edition = "2024"
 resolver = "3"
