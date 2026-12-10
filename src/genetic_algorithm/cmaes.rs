@@ -1,4 +1,4 @@
-//! CMA-ES (Hansen 2016, "The CMA Evolution Strategy: A Tutorial"), as an ask/tell optimiser over
+//! Active CMA-ES (Hansen 2023, arXiv:1604.00772v2), as an ask/tell optimiser over
 //! `f64` vectors. Lower values are better.
 
 use nalgebra::{DMatrix, DVector};
@@ -28,7 +28,8 @@ fn gamma(n: usize) -> f64 {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TuningStop {
-    /// The distribution or a candidate stopped being finite; the last valid state was kept.
+    /// The distribution or a candidate stopped being finite or positive-definite; the last valid
+    /// state was kept.
     Numerical,
     /// A whole step scored `-∞` (as fitness) or NaN.
     EmptyStep,
@@ -56,7 +57,8 @@ pub(crate) struct PruneCandidate {
 }
 
 
-/// A proposed new distribution, committed only if it is entirely finite.
+/// A proposed new distribution, committed only if finite with positive covariance diagonal (and
+/// valid eigendecomposition on a refresh step).
 pub(crate) struct Proposal {
     pub(crate) mean: DVector<f64>,
     pub(crate) sigma: f64,
@@ -177,12 +179,35 @@ impl Cmaes {
         let nf = n as f64;
         let lambda = 4 + (3.0 * nf.ln()).floor() as usize;
         let mu = lambda / 2;
-        let raw: Vec<f64> = (1..=mu).map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln()).collect();
-        let sum: f64 = raw.iter().sum();
-        let weights: Vec<f64> = raw.iter().map(|w| w / sum).collect();
-        let mueff = 1.0 / weights.iter().map(|w| w * w).sum::<f64>();
+        let raw: Vec<f64> = (1..=lambda)
+            .map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln())
+            .collect();
+        let pos_sum: f64 = raw[..mu].iter().sum();
+        let pos_sq_sum: f64 = raw[..mu].iter().map(|w| w * w).sum();
+        let mueff = pos_sum * pos_sum / pos_sq_sum;
+        let neg_sum: f64 = -raw[mu..].iter().filter(|&&w| w < 0.0).sum::<f64>();
+        let neg_sq_sum: f64 = raw[mu..].iter().filter(|&&w| w < 0.0).map(|w| w * w).sum();
+        let mueff_neg = neg_sum * neg_sum / neg_sq_sum;
         let cs = (mueff + 2.0) / (nf + mueff + 5.0);
         let c1 = 2.0 / ((nf + 1.3).powi(2) + mueff);
+        let cmu = (1.0 - c1)
+            .min(2.0 * (0.25 + mueff - 2.0 + 1.0 / mueff) / ((nf + 2.0).powi(2) + mueff));
+        let alpha_mu_neg = 1.0 + c1 / cmu;
+        let alpha_mueff_neg = 1.0 + 2.0 * mueff_neg / (mueff + 2.0);
+        let alpha_posdef_neg = (1.0 - c1 - cmu) / (nf * cmu);
+        let neg_scale = alpha_mu_neg.min(alpha_mueff_neg).min(alpha_posdef_neg);
+        let weights: Vec<f64> = raw
+            .iter()
+            .map(|&w| {
+                if w > 0.0 {
+                    w / pos_sum
+                } else if w < 0.0 {
+                    neg_scale * w / neg_sum
+                } else {
+                    0.0
+                }
+            })
+            .collect();
         self.n = n;
         self.lambda = lambda;
         self.mu = mu;
@@ -192,7 +217,7 @@ impl Cmaes {
         self.ds = 1.0 + 2.0 * (((mueff - 1.0) / (nf + 1.0)).sqrt() - 1.0).max(0.0) + cs;
         self.cc = (4.0 + mueff / nf) / (nf + 4.0 + 2.0 * mueff / nf);
         self.c1 = c1;
-        self.cmu = (1.0 - c1).min(2.0 * (mueff - 2.0 + 1.0 / mueff) / ((nf + 2.0).powi(2) + mueff));
+        self.cmu = cmu;
         self.chi_n = nf.sqrt() * (1.0 - 1.0 / (4.0 * nf) + 1.0 / (21.0 * nf * nf));
     }
 
@@ -328,7 +353,7 @@ impl Cmaes {
     }
 
 
-    /// Hansen 2016 B.3's ConditionCov, TolFun, TolX and Stagnation, in that order.
+    /// Hansen 2023 B.3's ConditionCov, TolFun, TolX and Stagnation, in that order.
     fn convergence_stop(&self, condition: Option<f64>, latest: &[f64]) -> Option<TuningStop> {
         if condition.is_some_and(|c| c > 1e14) {
             return Some(TuningStop::ConditionCov);
@@ -366,14 +391,14 @@ impl Cmaes {
     }
 
 
-    /// The update of the tutorial, from the step's `μ` best candidates by `rank`.
+    /// The active CMA-ES update (Hansen 2023, Eqs. 42–47), from the step's ranked candidates.
     fn propose(&self) -> Proposal {
         let order = rank(&self.values);
         let mut yw = DVector::zeros(self.n);
         let mut zw = DVector::zeros(self.n);
-        for (w, &k) in self.weights.iter().zip(&order) {
-            yw += &self.y[k] * *w;
-            zw += &self.z[k] * *w;
+        for (&w, &k) in self.weights[..self.mu].iter().zip(&order[..self.mu]) {
+            yw += &self.y[k] * w;
+            zw += &self.z[k] * w;
         }
         let mean = &self.mean + &yw * self.sigma;
         let ps = &self.ps * (1.0 - self.cs) + (&self.b * zw) * (self.cs * (2.0 - self.cs) * self.mueff).sqrt();
@@ -383,21 +408,43 @@ impl Cmaes {
         let hsig = if left < (1.4 + 2.0 / (self.n as f64 + 1.0)) * self.chi_n { 1.0 } else { 0.0 };
         let pc = &self.pc * (1.0 - self.cc) + &yw * (hsig * (self.cc * (2.0 - self.cc) * self.mueff).sqrt());
         let delta = (1.0 - hsig) * self.cc * (2.0 - self.cc);
-        let mut c = &self.c * (1.0 + self.c1 * delta - self.c1 - self.cmu);
+        let mut weight_sum = 1.0;
+        let mut active_neg = Vec::with_capacity(self.lambda - self.mu);
+        for (&w, &k) in self.weights[self.mu..].iter().zip(&order[self.mu..]) {
+            if w < 0.0
+                && self.values[k].is_some()
+                && let Some(z_hat) = unit_direction(&self.z[k])
+            {
+                weight_sum += w;
+                active_neg.push((w, z_hat));
+            }
+        }
+        let mut c = &self.c * (1.0 + self.c1 * delta - self.c1 - self.cmu * weight_sum);
         c.ger(self.c1, &pc, &pc, 1.0);
-        for (w, &k) in self.weights.iter().zip(&order) {
+        for (&w, &k) in self.weights[..self.mu].iter().zip(&order[..self.mu]) {
             c.ger(self.cmu * w, &self.y[k], &self.y[k], 1.0);
+        }
+        let nf = self.n as f64;
+        for (w, z_hat) in active_neg {
+            let u = &self.b * self.d.component_mul(&z_hat);
+            c.ger(self.cmu * w * nf, &u, &u, 1.0);
         }
         Proposal { mean, sigma, ps, pc, c }
     }
 
 
-    /// Commits `p` if every entry is finite (and, on a refresh step, its eigendecomposition is
-    /// valid). Returns the condition number after a refresh. On failure nothing changes.
+    /// Commits `p` if every entry is finite with positive covariance diagonal (and, on a refresh
+    /// step, its eigendecomposition is valid). Returns the condition number after a refresh. On
+    /// failure nothing changes.
     pub(crate) fn try_commit(&mut self, p: Proposal) -> Result<Option<f64>, TuningStop> {
         let finite = |v: &[f64]| v.iter().all(|x| x.is_finite());
-        if !(finite(p.mean.as_slice()) && p.sigma.is_finite() && finite(p.ps.as_slice()) && finite(p.pc.as_slice())
-            && finite(p.c.as_slice()))
+        let positive_diag = (0..self.n).all(|i| p.c[(i, i)] > 0.0);
+        if !(finite(p.mean.as_slice())
+            && p.sigma.is_finite()
+            && finite(p.ps.as_slice())
+            && finite(p.pc.as_slice())
+            && finite(p.c.as_slice())
+            && positive_diag)
         {
             return Err(TuningStop::Numerical);
         }
@@ -501,6 +548,21 @@ impl Cmaes {
         self.d = eigenvalues.map(f64::sqrt);
         self.eigen_at = self.updates;
         eigenvalues.max() / eigenvalues.min()
+    }
+}
+
+
+fn unit_direction(z: &DVector<f64>) -> Option<DVector<f64>> {
+    let scale = z.amax();
+    if !(scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    let scaled = z / scale;
+    let norm = scaled.norm();
+    if norm > 0.0 && norm.is_finite() {
+        Some(scaled / norm)
+    } else {
+        None
     }
 }
 
@@ -651,7 +713,11 @@ mod tests {
     fn parameters_at_n10() {
         let es = Cmaes::new(&[0.0; 10], &[1.0; 10]);
         assert_eq!((es.lambda, es.mu), (10, 5));
-        let w = [0.456273, 0.270753, 0.162231, 0.085234, 0.025510];
+        assert_eq!(es.weights.len(), es.lambda);
+        let w = [
+            0.456273, 0.270753, 0.162231, 0.085234, 0.025510,
+            -0.080013, -0.221764, -0.344555, -0.452864, -0.549750,
+        ];
         for (a, b) in es.weights.iter().zip(&w) {
             assert!((a - b).abs() < 1e-6, "{} vs {}", a, b);
         }
@@ -661,14 +727,114 @@ mod tests {
             (es.ds, 1.284429),
             (es.cc, 0.294990),
             (es.c1, 0.015284),
-            (es.cmu, 0.020154),
+            (es.cmu, 0.023552),
             (es.chi_n, 3.084727),
+            (es.weights[..es.mu].iter().sum::<f64>(), 1.0),
+            (es.weights.iter().sum::<f64>(), -0.648946),
         ] {
             assert!((a - b).abs() < 1e-6, "{} vs {}", a, b);
         }
     }
 
-    /// A plain-loop CMA-ES step at n = 2 (no nalgebra), written from the tutorial's equations.
+    #[test]
+    fn parameters_at_small_dimensions() {
+        struct ExpectedParams<'a> {
+            n: usize,
+            lambda: usize,
+            mu: usize,
+            weights: &'a [f64],
+            mueff: f64,
+            cs: f64,
+            ds: f64,
+            cc: f64,
+            c1: f64,
+            cmu: f64,
+            chi_n: f64,
+            weight_sum: f64,
+        }
+        let cases = [
+            ExpectedParams {
+                n: 1,
+                lambda: 4,
+                mu: 2,
+                weights: &[0.804163, 0.195837, -0.550016, -1.417878],
+                mueff: 1.459790,
+                cs: 0.463792,
+                ds: 1.463792,
+                cc: 0.689404,
+                c1: 0.296306,
+                cmu: 0.075493,
+                chi_n: 0.797619,
+                weight_sum: -0.967894,
+            },
+            ExpectedParams {
+                n: 2,
+                lambda: 6,
+                mu: 3,
+                weights: &[0.637043, 0.284570, 0.078387, -0.286384, -0.764958, -1.155982],
+                mueff: 2.028611,
+                cs: 0.446205,
+                ds: 1.446205,
+                cc: 0.624555,
+                c1: 0.154815,
+                cmu: 0.085593,
+                chi_n: 1.254273,
+                weight_sum: -1.207324,
+            },
+            ExpectedParams {
+                n: 3,
+                lambda: 7,
+                mu: 3,
+                weights: &[0.585645, 0.292823, 0.121532, 0.0, -0.424127, -0.770664, -1.063657],
+                mueff: 2.254815,
+                cs: 0.414909,
+                ds: 1.414909,
+                cc: 0.558801,
+                c1: 0.096410,
+                cmu: 0.069588,
+                chi_n: 1.596878,
+                weight_sum: -1.258448,
+            },
+        ];
+        for case in &cases {
+            let es = Cmaes::new(&vec![0.0; case.n], &vec![1.0; case.n]);
+            assert_eq!((es.lambda, es.mu, es.weights.len()), (case.lambda, case.mu, case.lambda));
+            for (a, b) in es.weights.iter().zip(case.weights) {
+                assert!((a - b).abs() < 1e-6, "n={}: {} vs {}", case.n, a, b);
+            }
+            if case.n == 3 {
+                assert_eq!(es.weights[3], 0.0);
+            }
+            for &(a, b) in &[
+                (es.mueff, case.mueff),
+                (es.cs, case.cs),
+                (es.ds, case.ds),
+                (es.cc, case.cc),
+                (es.c1, case.c1),
+                (es.cmu, case.cmu),
+                (es.chi_n, case.chi_n),
+                (es.weights[..es.mu].iter().sum::<f64>(), 1.0),
+                (es.weights.iter().sum::<f64>(), case.weight_sum),
+            ] {
+                assert!((a - b).abs() < 1e-6, "n={}: {} vs {}", case.n, a, b);
+            }
+        }
+    }
+
+    struct RefParams {
+        lambda: usize,
+        mu: usize,
+        w: Vec<f64>,
+        mueff: f64,
+        cs: f64,
+        ds: f64,
+        cc: f64,
+        c1: f64,
+        cmu: f64,
+        chi_n: f64,
+    }
+
+    /// A plain-loop active CMA-ES step at n = 2 (no nalgebra), written from the tutorial's equations.
     struct Reference {
         m: [f64; 2],
         sigma: f64,
@@ -683,21 +849,32 @@ mod tests {
     impl Reference {
         const N: f64 = 2.0;
 
-        fn params() -> (usize, Vec<f64>, f64, f64, f64, f64, f64, f64, f64) {
+        fn params() -> RefParams {
             let lambda = 4 + (3.0 * Self::N.ln()).floor() as usize;
             let mu = lambda / 2;
-            let raw: Vec<f64> = (1..=mu).map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln()).collect();
-            let sum: f64 = raw.iter().sum();
-            let w: Vec<f64> = raw.iter().map(|x| x / sum).collect();
-            let mueff = 1.0 / w.iter().map(|x| x * x).sum::<f64>();
+            let raw: Vec<f64> = (1..=lambda)
+                .map(|i| ((lambda as f64 + 1.0) / 2.0).ln() - (i as f64).ln())
+                .collect();
+            let pos_sum: f64 = raw[..mu].iter().sum();
+            let mueff = pos_sum * pos_sum / raw[..mu].iter().map(|x| x * x).sum::<f64>();
+            let neg_sum: f64 = -raw[mu..].iter().filter(|&&x| x < 0.0).sum::<f64>();
+            let mueff_neg = neg_sum * neg_sum / raw[mu..].iter().filter(|&&x| x < 0.0).map(|x| x * x).sum::<f64>();
             let n = Self::N;
             let cs = (mueff + 2.0) / (n + mueff + 5.0);
             let ds = 1.0 + 2.0 * (((mueff - 1.0) / (n + 1.0)).sqrt() - 1.0).max(0.0) + cs;
             let cc = (4.0 + mueff / n) / (n + 4.0 + 2.0 * mueff / n);
             let c1 = 2.0 / ((n + 1.3) * (n + 1.3) + mueff);
-            let cmu = (1.0 - c1).min(2.0 * (mueff - 2.0 + 1.0 / mueff) / ((n + 2.0) * (n + 2.0) + mueff));
+            let cmu = (1.0 - c1)
+                .min(2.0 * (0.25 + mueff - 2.0 + 1.0 / mueff) / ((n + 2.0) * (n + 2.0) + mueff));
+            let alpha = (1.0 + c1 / cmu)
+                .min(1.0 + 2.0 * mueff_neg / (mueff + 2.0))
+                .min((1.0 - c1 - cmu) / (n * cmu));
+            let w: Vec<f64> = raw
+                .iter()
+                .map(|&x| if x > 0.0 { x / pos_sum } else if x < 0.0 { alpha * x / neg_sum } else { 0.0 })
+                .collect();
             let chi_n = n.sqrt() * (1.0 - 1.0 / (4.0 * n) + 1.0 / (21.0 * n * n));
-            (lambda, w, mueff, cs, ds, cc, c1, cmu, chi_n)
+            RefParams { lambda, mu, w, mueff, cs, ds, cc, c1, cmu, chi_n }
         }
 
         fn sample(&self, z: &[f64; 2]) -> ([f64; 2], [f64; 2]) {
@@ -709,12 +886,20 @@ mod tests {
             ([self.m[0] + self.sigma * y[0], self.m[1] + self.sigma * y[1]], y)
         }
 
+        fn cached_mahalanobis_norm_sq(&self, y: &[f64; 2]) -> f64 {
+            let bty0 = self.b[0][0] * y[0] + self.b[1][0] * y[1];
+            let bty1 = self.b[0][1] * y[0] + self.b[1][1] * y[1];
+            let z0 = bty0 / self.d[0];
+            let z1 = bty1 / self.d[1];
+            z0 * z0 + z1 * z1
+        }
+
         fn update(&mut self, zs: &[[f64; 2]], ys: &[[f64; 2]], values: &[f64]) {
-            let (_, w, mueff, cs, ds, cc, c1, cmu, chi_n) = Self::params();
+            let RefParams { mu, w, mueff, cs, ds, cc, c1, cmu, chi_n, .. } = Self::params();
             let mut order: Vec<usize> = (0..values.len()).collect();
             order.sort_by(|&a, &b| values[a].partial_cmp(&values[b]).unwrap());
             let (mut yw, mut zw) = ([0.0; 2], [0.0; 2]);
-            for (i, &k) in order.iter().take(w.len()).enumerate() {
+            for (i, &k) in order.iter().take(mu).enumerate() {
                 for j in 0..2 {
                     yw[j] += w[i] * ys[k][j];
                     zw[j] += w[i] * zs[k][j];
@@ -737,14 +922,22 @@ mod tests {
                 self.pc[j] = (1.0 - cc) * self.pc[j] + kpc * yw[j];
             }
             let delta = (1.0 - hsig) * cc * (2.0 - cc);
+            let sum_w: f64 = 1.0 + w[mu..].iter().sum::<f64>();
             let mut c = [[0.0; 2]; 2];
             for r in 0..2 {
                 for s in 0..2 {
                     let mut rank_mu = 0.0;
-                    for (i, &k) in order.iter().take(w.len()).enumerate() {
-                        rank_mu += w[i] * ys[k][r] * ys[k][s];
+                    for (i, &k) in order.iter().enumerate() {
+                        let wi = if w[i] >= 0.0 {
+                            w[i]
+                        } else {
+                            w[i] * Self::N / self.cached_mahalanobis_norm_sq(&ys[k])
+                        };
+                        rank_mu += wi * ys[k][r] * ys[k][s];
                     }
-                    c[r][s] = (1.0 + c1 * delta - c1 - cmu) * self.c[r][s] + c1 * self.pc[r] * self.pc[s] + cmu * rank_mu;
+                    c[r][s] = (1.0 + c1 * delta - c1 - cmu * sum_w) * self.c[r][s]
+                        + c1 * self.pc[r] * self.pc[s]
+                        + cmu * rank_mu;
                 }
             }
             self.c = c;
@@ -766,7 +959,7 @@ mod tests {
             d: [0.1, 2.0],
             u: 0,
         };
-        let (lambda, ..) = Reference::params();
+        let lambda = Reference::params().lambda;
         assert_eq!(es.lambda, lambda);
         let mut rng = StdRng::seed_from_u64(seed);
         let mut ref_rng = StdRng::seed_from_u64(seed);
@@ -827,6 +1020,129 @@ mod tests {
     }
 
     #[test]
+    fn stale_factors_and_hsig_zero_match_reference() {
+        let lambda = Reference::params().lambda;
+        let mut es = Cmaes::new(&[0.5, -1.0], &[0.1, 2.0]);
+        let mut reference = Reference {
+            m: [0.5, -1.0],
+            sigma: 1.0,
+            ps: [0.0; 2],
+            pc: [0.0; 2],
+            c: [[0.01, 0.0], [0.0, 4.0]],
+            b: [[1.0, 0.0], [0.0, 1.0]],
+            d: [0.1, 2.0],
+            u: 0,
+        };
+        let mut rng = StdRng::seed_from_u64(19);
+        let mut ref_rng = StdRng::seed_from_u64(19);
+        let steps_values = [[3.0, 1.0, 4.0, 1.5, 5.0, 9.0], [2.0, 7.0, 1.0, 8.0, 2.5, 0.5]];
+
+        for (step_index, values) in steps_values.iter().enumerate() {
+            let zs: Vec<[f64; 2]> = (0..lambda)
+                .map(|_| [ref_rng.sample(StandardNormal), ref_rng.sample(StandardNormal)])
+                .collect();
+            let mut ys = Vec::new();
+            for (k, z) in zs.iter().enumerate() {
+                let (_, y) = reference.sample(z);
+                ys.push(y);
+                let (core_k, _) = es.ask(&mut rng).expect("not stopped");
+                assert_eq!(core_k, k);
+            }
+            for (k, &v) in values.iter().enumerate() {
+                es.tell(k, Some(v));
+            }
+            reference.update(&zs, &ys, values);
+
+            if step_index == 0 {
+                assert_eq!((es.updates, es.eigen_at), (1, 0));
+            } else {
+                assert_eq!((es.updates, es.eigen_at), (2, 2));
+            }
+            for j in 0..2 {
+                assert!(close(es.mean[j], reference.m[j], 1e-9), "step {} mean", step_index);
+                assert!(close(es.ps[j], reference.ps[j], 1e-9), "step {} ps", step_index);
+                assert!(close(es.pc[j], reference.pc[j], 1e-9), "step {} pc", step_index);
+                for k in 0..2 {
+                    assert!(close(es.c[(j, k)], reference.c[j][k], 1e-9), "step {} c", step_index);
+                }
+            }
+            assert!(close(es.sigma, reference.sigma, 1e-9), "step {} sigma", step_index);
+        }
+
+        let mut es = Cmaes::new(&[0.5, -1.0], &[0.4, 1.5]);
+        es.ps = DVector::from_column_slice(&[5.0, 5.0]);
+        es.pc = DVector::from_column_slice(&[0.3, -0.2]);
+        let pc_before = es.pc.clone();
+        let mut reference = Reference {
+            m: [0.5, -1.0],
+            sigma: 1.0,
+            ps: [5.0, 5.0],
+            pc: [0.3, -0.2],
+            c: [[0.16, 0.0], [0.0, 2.25]],
+            b: [[1.0, 0.0], [0.0, 1.0]],
+            d: [0.4, 1.5],
+            u: 0,
+        };
+        let mut rng = StdRng::seed_from_u64(29);
+        let mut ref_rng = StdRng::seed_from_u64(29);
+        let values = [4.0, 1.0, 3.0, 2.0, 6.0, 5.0];
+        let zs: Vec<[f64; 2]> = (0..lambda)
+            .map(|_| [ref_rng.sample(StandardNormal), ref_rng.sample(StandardNormal)])
+            .collect();
+        let mut ys = Vec::new();
+        for (k, z) in zs.iter().enumerate() {
+            let (_, y) = reference.sample(z);
+            ys.push(y);
+            let (core_k, _) = es.ask(&mut rng).expect("not stopped");
+            assert_eq!(core_k, k);
+        }
+        for (k, &v) in values.iter().enumerate() {
+            es.tell(k, Some(v));
+        }
+        reference.update(&zs, &ys, &values);
+        assert!(close(es.pc[0], (1.0 - es.cc) * pc_before[0], 1e-12));
+        assert!(close(es.pc[1], (1.0 - es.cc) * pc_before[1], 1e-12));
+        for j in 0..2 {
+            assert!(close(es.mean[j], reference.m[j], 1e-9), "hsig=0 mean");
+            assert!(close(es.ps[j], reference.ps[j], 1e-9), "hsig=0 ps");
+            assert!(close(es.pc[j], reference.pc[j], 1e-9), "hsig=0 pc");
+            for k in 0..2 {
+                assert!(close(es.c[(j, k)], reference.c[j][k], 1e-9), "hsig=0 c");
+            }
+        }
+        assert!(close(es.sigma, reference.sigma, 1e-9), "hsig=0 sigma");
+    }
+
+    #[test]
+    fn odd_lambda_zero_weight_rank_does_not_affect_c() {
+        let mut a = Cmaes::new(&[0.0; 3], &[1.0; 3]);
+        assert_eq!((a.lambda, a.mu, a.weights[3]), (7, 3, 0.0));
+        let mut rng = StdRng::seed_from_u64(31);
+        for _ in 0..a.lambda {
+            a.ask(&mut rng).expect("not stopped");
+        }
+        let mut b = a.clone();
+        b.z[3] = DVector::from_column_slice(&[10.0, -7.0, 4.0]);
+        b.y[3] = &b.b * b.d.component_mul(&b.z[3]);
+        let mut c = a.clone();
+        c.z[3] = DVector::zeros(3);
+        c.y[3] = DVector::zeros(3);
+        for k in 0..a.lambda {
+            a.tell(k, Some(k as f64));
+            b.tell(k, Some(k as f64));
+            c.tell(k, Some(k as f64));
+        }
+        assert_eq!((a.updates, a.stop), (1, None));
+        assert_eq!((b.updates, b.stop), (1, None));
+        assert_eq!((c.updates, c.stop), (1, None));
+        let bits = |m: &DMatrix<f64>| m.iter().map(|v| v.to_bits()).collect::<Vec<u64>>();
+        assert_eq!(bits(&a.c), bits(&b.c));
+        assert_eq!(bits(&a.c), bits(&c.c));
+        assert_eq!(a.mean, b.mean);
+        assert_eq!(a.mean, c.mean);
+    }
+
+    #[test]
     fn lazy_refresh_schedule() {
         let mut es = Cmaes::new(&[1.0; 100], &[1.0; 100]);
         let threshold = 0.5 / (es.n as f64 * (es.c1 + es.cmu));
@@ -848,7 +1164,7 @@ mod tests {
                 assert_eq!(es.d, before.2);
             }
         }
-        assert_eq!(last_refresh, 14, "refreshes at updates 7 and 14");
+        assert_eq!(last_refresh, 18, "refreshes at updates 6, 12 and 18");
     }
 
     #[test]
@@ -1448,5 +1764,293 @@ mod tests {
             expected.stop = Some(TuningStop::Numerical);
             assert_eq!(e, expected, "{:?}", cand);
         }
+    }
+
+    #[test]
+    fn active_update_shrinks_variance_along_worst_directions() {
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+        let mut rng = StdRng::seed_from_u64(41);
+        for _ in 0..es.lambda {
+            es.ask(&mut rng).expect("not stopped");
+        }
+        for k in 0..es.mu {
+            es.z[k] = DVector::zeros(2);
+            es.y[k] = DVector::zeros(2);
+        }
+        for k in es.mu..es.lambda {
+            es.z[k] = DVector::from_column_slice(&[2.5, 0.0]);
+            es.y[k] = &es.b * es.d.component_mul(&es.z[k]);
+        }
+        let pos_only_c00 = 1.0 - es.c1 - es.cmu;
+        let neg_sum: f64 = es.weights[es.mu..].iter().sum();
+        let expected_c00 = (1.0 - es.c1 - es.cmu * (1.0 + neg_sum)) + es.cmu * neg_sum * 2.0;
+        let expected_c11 = 1.0 - es.c1 - es.cmu * (1.0 + neg_sum);
+        for k in 0..es.lambda {
+            es.tell(k, Some(k as f64));
+        }
+        assert!(es.c[(0, 0)] < pos_only_c00);
+        assert!(close(es.c[(0, 0)], expected_c00, 1e-12));
+        assert!(close(es.c[(1, 1)], expected_c11, 1e-12));
+        assert!(es.c[(0, 1)].abs() < 1e-12);
+    }
+
+    #[test]
+    fn partial_step_handles_missing_and_infinite_values() {
+        let mut es = Cmaes::new(&[0.3, -0.4], &[0.8, 1.2]);
+        let mut rng = StdRng::seed_from_u64(43);
+        let xs: Vec<DVector<f64>> = (0..es.lambda).map(|_| es.ask(&mut rng).expect("not stopped").1).collect();
+        let ys_snapshot = es.y.clone();
+        let c0 = es.c.clone();
+        let expected_mean = recombined(&es, &xs, &[0, 1, 2]);
+        let mut yw = DVector::zeros(2);
+        for (i, &k) in [0usize, 1, 2].iter().enumerate() {
+            yw += &ys_snapshot[k] * es.weights[i];
+        }
+        let pc = &yw * (es.cc * (2.0 - es.cc) * es.mueff).sqrt();
+        let mut expected_c = &c0 * (1.0 - es.c1 - es.cmu);
+        expected_c.ger(es.c1, &pc, &pc, 1.0);
+        for (i, &k) in [0usize, 1, 2].iter().enumerate() {
+            expected_c.ger(es.cmu * es.weights[i], &ys_snapshot[k], &ys_snapshot[k], 1.0);
+        }
+        for (k, &v) in [Some(0.0), Some(1.0), Some(2.0), None, None, None].iter().enumerate() {
+            es.tell(k, v);
+        }
+        assert_eq!(es.updates, 1);
+        for j in 0..2 {
+            assert!(close(es.mean[j], expected_mean[j], 1e-12));
+            for k in 0..2 {
+                assert!(close(es.c[(j, k)], expected_c[(j, k)], 1e-12));
+            }
+        }
+
+        let mut es_zero = Cmaes::new(&[0.3, -0.4], &[0.8, 1.2]);
+        for _ in 0..es_zero.lambda {
+            es_zero.ask(&mut rng).expect("not stopped");
+        }
+        for k in 0..es_zero.lambda {
+            es_zero.z[k] = DVector::zeros(2);
+            es_zero.y[k] = DVector::zeros(2);
+        }
+        let expected_decay_c = &es_zero.c * (1.0 - es_zero.c1 - es_zero.cmu);
+        for (k, &v) in [Some(0.0), Some(1.0), Some(2.0), None, None, None].iter().enumerate() {
+            es_zero.tell(k, v);
+        }
+        assert_eq!(es_zero.c, expected_decay_c);
+
+        let inf = f64::INFINITY;
+        let mut es = Cmaes::new(&[0.3, -0.4], &[0.8, 1.2]);
+        let xs: Vec<DVector<f64>> = (0..es.lambda).map(|_| es.ask(&mut rng).expect("not stopped").1).collect();
+        let ys_snapshot = es.y.clone();
+        let zs_snapshot = es.z.clone();
+        let c0 = es.c.clone();
+        let values = [Some(1.0), Some(-inf), Some(0.0), Some(inf), None, Some(1.0)];
+        let picked = [1usize, 2, 0];
+        let expected_mean = recombined(&es, &xs, &picked);
+        let mut yw = DVector::zeros(2);
+        for (i, &k) in picked.iter().enumerate() {
+            yw += &ys_snapshot[k] * es.weights[i];
+        }
+        let pc = &yw * (es.cc * (2.0 - es.cc) * es.mueff).sqrt();
+        let weight_sum = 1.0 + es.weights[3] + es.weights[4];
+        let mut expected_c = &c0 * (1.0 - es.c1 - es.cmu * weight_sum);
+        expected_c.ger(es.c1, &pc, &pc, 1.0);
+        for (i, &k) in picked.iter().enumerate() {
+            expected_c.ger(es.cmu * es.weights[i], &ys_snapshot[k], &ys_snapshot[k], 1.0);
+        }
+        for &(slot, k) in &[(3usize, 5usize), (4usize, 3usize)] {
+            let z_norm_sq = zs_snapshot[k].norm_squared();
+            expected_c.ger(es.cmu * es.weights[slot] * 2.0 / z_norm_sq, &ys_snapshot[k], &ys_snapshot[k], 1.0);
+        }
+        for (k, &v) in values.iter().enumerate() {
+            es.tell(k, v);
+        }
+        assert_eq!(es.updates, 1);
+        for j in 0..2 {
+            assert!(close(es.mean[j], expected_mean[j], 1e-12));
+            for k in 0..2 {
+                assert!(close(es.c[(j, k)], expected_c[(j, k)], 1e-12));
+            }
+        }
+    }
+
+    #[test]
+    fn degenerate_and_subnormal_z_negative_samples() {
+        let mut rng = StdRng::seed_from_u64(47);
+
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+        for _ in 0..es.lambda {
+            es.ask(&mut rng).expect("not stopped");
+        }
+        for k in 0..es.mu {
+            es.z[k] = DVector::zeros(2);
+            es.y[k] = DVector::zeros(2);
+        }
+        es.z[3] = DVector::from_column_slice(&[1.0, 0.0]);
+        es.y[3] = &es.b * es.d.component_mul(&es.z[3]);
+        es.z[4] = DVector::from_column_slice(&[0.0, 1.0]);
+        es.y[4] = &es.b * es.d.component_mul(&es.z[4]);
+        es.z[5] = DVector::zeros(2);
+        es.y[5] = DVector::zeros(2);
+        let weight_sum = 1.0 + es.weights[3] + es.weights[4];
+        let mut expected_c = &es.c * (1.0 - es.c1 - es.cmu * weight_sum);
+        expected_c[(0, 0)] += es.cmu * es.weights[3] * 2.0;
+        expected_c[(1, 1)] += es.cmu * es.weights[4] * 2.0;
+        for k in 0..es.lambda {
+            es.tell(k, Some(k as f64));
+        }
+        assert_eq!(es.stop, None);
+        assert!(no_nan(&es));
+        for r in 0..2 {
+            for s in 0..2 {
+                assert!(close(es.c[(r, s)], expected_c[(r, s)], 1e-12));
+            }
+        }
+        assert!(decompose(&es.c, es.n).is_ok());
+
+        let mut es = Cmaes::new(&[0.0; 3], &[1.0; 3]);
+        for _ in 0..es.lambda {
+            es.ask(&mut rng).expect("not stopped");
+        }
+        for k in 0..=es.mu {
+            es.z[k] = DVector::zeros(3);
+            es.y[k] = DVector::zeros(3);
+        }
+        let z_sub = DVector::from_column_slice(&[2.72e-162, 1.57e-162, 1.57e-162]);
+        for k in (es.mu + 1)..es.lambda {
+            es.z[k] = z_sub.clone();
+            es.y[k] = &es.b * es.d.component_mul(&es.z[k]);
+        }
+        let exact_dir = DVector::from_column_slice(&[2.72, 1.57, 1.57]);
+        let exact_unit = &exact_dir / exact_dir.norm();
+        let neg_sum: f64 = es.weights[(es.mu + 1)..].iter().sum();
+        let mut expected_c = &es.c * (1.0 - es.c1 - es.cmu * (1.0 + neg_sum));
+        expected_c.ger(es.cmu * neg_sum * 3.0, &exact_unit, &exact_unit, 1.0);
+        for k in 0..es.lambda {
+            es.tell(k, Some(k as f64));
+        }
+        assert_eq!(es.stop, None);
+        assert!(decompose(&es.c, es.n).is_ok());
+        for r in 0..3 {
+            for s in 0..3 {
+                assert!(close(es.c[(r, s)], expected_c[(r, s)], 1e-12), "({},{}) {} vs {}", r, s, es.c[(r, s)], expected_c[(r, s)]);
+            }
+        }
+
+        let mut es = Cmaes::new(&[0.0, 0.0], &[0.1, 1.0]);
+        for _ in 0..es.lambda {
+            es.ask(&mut rng).expect("not stopped");
+        }
+        for k in 0..es.mu {
+            es.z[k] = DVector::zeros(2);
+            es.y[k] = DVector::zeros(2);
+        }
+        let tiny_z = DVector::from_column_slice(&[f64::from_bits(1), 0.0]);
+        for k in es.mu..es.lambda {
+            es.z[k] = tiny_z.clone();
+            es.y[k] = &es.b * es.d.component_mul(&es.z[k]);
+            assert_eq!(es.y[k][0], 0.0);
+        }
+        let neg_sum: f64 = es.weights[es.mu..].iter().sum();
+        let expected_c00 = (1.0 - es.c1 - es.cmu * (1.0 + neg_sum)) * 0.01 + es.cmu * neg_sum * 2.0 * 0.01;
+        for k in 0..es.lambda {
+            es.tell(k, Some(k as f64));
+        }
+        assert_eq!(es.stop, None);
+        assert!(close(es.c[(0, 0)], expected_c00, 1e-12));
+    }
+
+    #[test]
+    fn non_positive_diagonal_and_indefinite_refresh_rollback() {
+        for bad_diag in [0.0, -1e-6] {
+            let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+            let before = state(&es);
+            let eigen_at_before = es.eigen_at;
+            let mut c = es.c.clone();
+            c[(0, 0)] = bad_diag;
+            let proposal = Proposal {
+                mean: DVector::from_column_slice(&[2.5, -3.5]),
+                sigma: 2.25,
+                ps: DVector::from_column_slice(&[0.7, -0.4]),
+                pc: DVector::from_column_slice(&[-0.9, 1.1]),
+                c,
+            };
+            assert_eq!(es.try_commit(proposal), Err(TuningStop::Numerical));
+            assert_eq!(state(&es), before);
+            assert_eq!(es.eigen_at, eigen_at_before);
+            assert_eq!(es.stop, None);
+        }
+
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+        es.updates = 1;
+        es.eigen_at = 0;
+        let before = state(&es);
+        let eigen_at_before = es.eigen_at;
+        let indefinite = DMatrix::from_row_slice(2, 2, &[1.0, 2.0, 2.0, 1.0]);
+        let proposal = Proposal {
+            mean: DVector::from_column_slice(&[1.5, -2.5]),
+            sigma: 1.75,
+            ps: DVector::from_column_slice(&[-0.3, 0.8]),
+            pc: DVector::from_column_slice(&[0.6, -0.2]),
+            c: indefinite,
+        };
+        assert_eq!(es.try_commit(proposal), Err(TuningStop::Numerical));
+        assert_eq!(state(&es), before);
+        assert_eq!(es.eigen_at, eigen_at_before);
+        assert_eq!(es.stop, None);
+
+        let mut es = Cmaes::new(&[0.0, 0.0], &[1.0, 1.0]);
+        es.pc = DVector::from_element(2, 1e156);
+        es.falls = 12;
+        es.sigma_bar = 0.75;
+        let before = state(&es);
+        let trend_before = (es.sigma_bar, es.falls, es.prune_due);
+        let mut rng = StdRng::seed_from_u64(53);
+        let values: Vec<Option<f64>> = (0..es.lambda).map(|k| Some(k as f64)).collect();
+        step(&mut es, &mut rng, &values);
+        assert_eq!(es.stop, Some(TuningStop::Numerical));
+        assert_eq!(es.steps, 1);
+        assert_eq!((es.best_history.len(), es.median_history.len()), (1, 1));
+        assert_eq!(state(&es), before);
+        assert_eq!((es.sigma_bar, es.falls, es.prune_due), trend_before);
+    }
+
+    #[test]
+    fn adversarial_aligned_negative_steps_at_n3_match_spd_bound() {
+        let mut es = Cmaes::new(&[0.0; 3], &[1.0; 3]);
+        assert_eq!((es.lambda, es.mu), (7, 3));
+        let u = DVector::from_column_slice(&[1.0 / 3.0, -2.0 / 3.0, 2.0 / 3.0]);
+        let neg_sum: f64 = es.weights[(es.mu + 1)..].iter().sum();
+        let beta = 1.0 - es.c1 - es.cmu * (1.0 + neg_sum);
+        let sub = es.cmu * 3.0 * (-neg_sum);
+        let expected_min_eig = beta * (beta - sub) - sub;
+        assert!(close(expected_min_eig, 0.04360039, 1e-6));
+
+        let mut rng = StdRng::seed_from_u64(59);
+        for step_index in 0..2 {
+            for _ in 0..es.lambda {
+                es.ask(&mut rng).expect("not stopped");
+            }
+            for k in 0..=es.mu {
+                es.z[k] = DVector::zeros(3);
+                es.y[k] = DVector::zeros(3);
+            }
+            for k in (es.mu + 1)..es.lambda {
+                es.z[k] = u.clone();
+                es.y[k] = &es.b * es.d.component_mul(&es.z[k]);
+            }
+            for k in 0..es.lambda {
+                es.tell(k, Some(k as f64));
+            }
+            assert_eq!(es.stop, None);
+            if step_index == 0 {
+                assert_eq!((es.updates, es.eigen_at), (1, 0));
+            } else {
+                assert_eq!((es.updates, es.eigen_at), (2, 2));
+            }
+        }
+        let quad = (u.transpose() * &es.c * &u)[(0, 0)];
+        assert!(close(quad, expected_min_eig, 1e-9), "{} vs {}", quad, expected_min_eig);
+        assert!(es.d.iter().all(|&v| v > 0.0));
+        assert!(close(es.d.min().powi(2), expected_min_eig, 1e-9));
     }
 }
